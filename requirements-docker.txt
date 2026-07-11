@@ -1,0 +1,9 @@
+DrissionPage>=4.1.1.2
+curl_cffi>=0.13.0
+customtkinter>=5.2.0
+requests>=2.32.0
+psutil>=5.9.0
+DataRecorder>=3.6.0
+DownloadKit>=2.0.0
+tldextract>=5.0.0
+websocket-client>=1.8.0

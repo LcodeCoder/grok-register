@@ -1,0 +1,10 @@
+# Runtime data (config, accounts, screenshots)
+data/
+data/**
+
+# Build artifacts
+__pycache__/
+*.pyc
+.venv/
+.idea/
+*.log

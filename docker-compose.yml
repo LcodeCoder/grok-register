@@ -1,0 +1,32 @@
+services:
+  grok-register:
+    build: .
+    image: grok-register:latest
+    container_name: grok-register
+    restart: unless-stopped
+    ports:
+      - "10007:6080"
+    environment:
+      DISPLAY: ":99"
+      APP_MODE: gui
+      SCREEN_WIDTH: "1440"
+      SCREEN_HEIGHT: "900"
+      # Let curl_cffi / requests reach host mihomo when config proxy points at host-gateway
+      http_proxy: ""
+      https_proxy: ""
+      no_proxy: "localhost,127.0.0.1"
+    volumes:
+      - ./data:/app/data
+      - ./data/cpa_auths:/app/cpa_auths
+      - ./data/screenshots:/app/screenshots
+      # Optional: hot-load into local CLIProxyAPI auth dir
+      - /web/cpa/CLIProxyAPI/auths:/cpa_hotload
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    shm_size: "1gb"
+    # Chromium needs more than default pids sometimes
+    security_opt:
+      - seccomp:unconfined
+    # Keep browser usable under Docker
+    cap_add:
+      - SYS_ADMIN

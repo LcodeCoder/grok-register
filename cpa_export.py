@@ -1,0 +1,319 @@
+"""Register-machine hook: mint CPA xai auth after successful registration.
+
+OIDC package lives at ./cpa_xai (bundled with this project).
+Optional override: config `api_reverse_tools` / env `API_REVERSE_TOOLS`
+points at a directory that *contains* the `cpa_xai` package.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sys
+import time
+import urllib.request
+import uuid
+from pathlib import Path
+from typing import Any, Callable
+
+_REG_DIR = Path(__file__).resolve().parent
+_DEFAULT_OUT = _REG_DIR / "cpa_auths"
+_DEFAULT_CPA = Path("")  # empty = do not assume a machine-local CPA path
+
+
+def resolve_cpa_proxy(cfg: dict) -> str:
+    """Resolve CPA outbound proxy, supporting an explicit direct mode."""
+    configured = str(cfg.get("cpa_proxy") or "").strip()
+    if configured.lower() in {"direct", "none", "off", "disabled"}:
+        return ""
+    if configured:
+        return configured
+    fallback = str(cfg.get("proxy") or "").strip()
+    if fallback:
+        return fallback
+    return (
+        os.environ.get("https_proxy")
+        or os.environ.get("HTTPS_PROXY")
+        or os.environ.get("http_proxy")
+        or ""
+    ).strip()
+
+
+def upload_cpa_auth_file(
+    auth_path: str | Path,
+    config: dict,
+    log_callback: Callable[[str], None] | None = None,
+) -> dict:
+    """Upload one auth JSON file through the CLIProxyAPI management API."""
+    log = log_callback or (lambda m: print(m, flush=True))
+    src = Path(auth_path).resolve()
+    base = str(config.get("cpa_management_base") or "").strip().rstrip("/")
+    key = str(config.get("cpa_management_key") or "").strip()
+    if not base or not key:
+        raise ValueError("CPA management 地址或密码未配置")
+    if base.endswith("/v0/management"):
+        base = base[: -len("/v0/management")]
+    url = f"{base}/v0/management/auth-files"
+    headers = {
+        "Authorization": f"Bearer {key}",
+        "User-Agent": "grok-register/1.0",
+    }
+    raw = ""
+    status = 0
+    last_err: Exception | None = None
+
+    # Prefer curl_cffi multipart; urllib often gets 403 behind CDN/WAF.
+    try:
+        from curl_cffi import requests as cf_requests
+
+        with open(src, "rb") as fh:
+            resp = cf_requests.post(
+                url,
+                headers=headers,
+                files={"file": (src.name, fh, "application/json")},
+                timeout=30,
+                proxies={"http": None, "https": None},
+            )
+        status = int(resp.status_code)
+        raw = resp.text or ""
+    except Exception as e1:  # noqa: BLE001
+        last_err = e1
+        try:
+            import requests as py_requests
+
+            with open(src, "rb") as fh:
+                resp = py_requests.post(
+                    url,
+                    headers=headers,
+                    files={"file": (src.name, fh, "application/json")},
+                    timeout=30,
+                    proxies={"http": None, "https": None},
+                )
+            status = int(resp.status_code)
+            raw = resp.text or ""
+            last_err = None
+        except Exception as e2:  # noqa: BLE001
+            last_err = e2
+            boundary = f"----grokreg{uuid.uuid4().hex}"
+            crlf = chr(13) + chr(10)
+            head = (
+                f"--{boundary}{crlf}"
+                f'Content-Disposition: form-data; name="file"; filename="{src.name}"{crlf}'
+                f"Content-Type: application/json{crlf}{crlf}"
+            ).encode("utf-8")
+            tail = f"{crlf}--{boundary}--{crlf}".encode("ascii")
+            body = head + src.read_bytes() + tail
+            request = urllib.request.Request(
+                url,
+                data=body,
+                method="POST",
+                headers={
+                    "Authorization": f"Bearer {key}",
+                    "Content-Type": f"multipart/form-data; boundary={boundary}",
+                    "Content-Length": str(len(body)),
+                    "User-Agent": "grok-register/1.0",
+                },
+            )
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            try:
+                with opener.open(request, timeout=30) as response:
+                    raw = response.read().decode("utf-8", errors="replace")
+                    status = int(getattr(response, "status", 200) or 200)
+                last_err = None
+            except Exception as e3:  # noqa: BLE001
+                last_err = e3
+                raise RuntimeError(f"CPA management upload failed: {e3}") from e3
+
+    if status < 200 or status >= 300:
+        detail = raw[:300] if raw else (str(last_err) if last_err else "")
+        raise RuntimeError(f"CPA management upload HTTP {status}: {detail}")
+    try:
+        payload = json.loads(raw) if raw else {}
+    except json.JSONDecodeError:
+        payload = {"response": raw[:300]}
+    log(f"[cpa] management upload -> {base} ({src.name})")
+    return {"ok": True, "status": status, "response": payload}
+
+
+def _ensure_cpa_xai_on_path(tools_dir: str | Path | None = None) -> Path:
+    """Put the parent of `cpa_xai` on sys.path. Default: this project root."""
+    if tools_dir:
+        tools = Path(tools_dir).expanduser().resolve()
+    else:
+        env = (os.environ.get("API_REVERSE_TOOLS") or "").strip()
+        tools = Path(env).expanduser().resolve() if env else _REG_DIR
+    # If user pointed at .../cpa_xai itself, use its parent
+    if tools.name == "cpa_xai" and (tools / "__init__.py").is_file():
+        tools = tools.parent
+    if str(tools) not in sys.path:
+        sys.path.insert(0, str(tools))
+    return tools
+
+
+def export_cookies_from_page(page: Any) -> list[dict]:
+    """Best-effort export of cookies from a DrissionPage tab/browser."""
+    if page is None:
+        return []
+    cookies = None
+    for getter in (
+        lambda: page.cookies(all_domains=True, all_info=True),
+        lambda: page.cookies(all_domains=True),
+        lambda: page.cookies(),
+    ):
+        try:
+            cookies = getter()
+            if cookies:
+                break
+        except TypeError:
+            continue
+        except Exception:
+            continue
+    if not cookies:
+        try:
+            browser = getattr(page, "browser", None)
+            if browser is not None:
+                cookies = browser.cookies()
+        except Exception:
+            cookies = None
+    if isinstance(cookies, list):
+        return [c for c in cookies if isinstance(c, dict)]
+    return []
+
+
+def export_cpa_xai_for_account(
+    email: str,
+    password: str,
+    *,
+    page: Any | None = None,
+    cookies: Any | None = None,
+    sso: str | None = None,
+    config: dict | None = None,
+    log_callback: Callable[[str], None] | None = None,
+) -> dict:
+    """Mint OIDC + write xai-<email>.json under register cpa_auths (and optional CPA auth-dir)."""
+    cfg = config or {}
+    log = log_callback or (lambda m: print(m, flush=True))
+
+    if not cfg.get("cpa_export_enabled", True):
+        log("[cpa] export disabled")
+        return {"ok": False, "skipped": True, "reason": "disabled"}
+
+    tools_dir = cfg.get("api_reverse_tools") or cfg.get("cpa_xai_parent") or None
+    _ensure_cpa_xai_on_path(tools_dir)
+
+    try:
+        from cpa_xai import mint_and_export  # type: ignore
+    except Exception as e:  # noqa: BLE001
+        log(f"[cpa] import cpa_xai failed: {e}")
+        return {"ok": False, "error": f"import: {e}"}
+
+    out_dir = Path(cfg.get("cpa_auth_dir") or _DEFAULT_OUT).expanduser()
+    if not out_dir.is_absolute():
+        out_dir = (_REG_DIR / out_dir).resolve()
+
+    hotload_raw = (cfg.get("cpa_hotload_dir") or "").strip()
+    cpa_dir = Path(hotload_raw).expanduser() if hotload_raw else None
+    if cpa_dir and not cpa_dir.is_absolute():
+        cpa_dir = (_REG_DIR / cpa_dir).resolve()
+
+    # Priority: cpa_proxy > proxy > env. "direct" explicitly disables all proxies.
+    proxy = resolve_cpa_proxy(cfg)
+    # Default headed: headless is frequently Cloudflare-blocked on accounts.x.ai
+    headless = bool(cfg.get("cpa_headless", False))
+    probe = bool(cfg.get("cpa_probe_after_write", True))
+    probe_chat = bool(cfg.get("cpa_probe_chat", False))
+    timeout = float(cfg.get("cpa_mint_timeout_sec", 240))
+    base_url = cfg.get("cpa_base_url") or "https://cli-chat-proxy.grok.com/v1"
+    force_standalone = bool(cfg.get("cpa_force_standalone", True))
+    cookie_inject = bool(cfg.get("cpa_mint_cookie_inject", True))
+    reuse_browser = bool(cfg.get("cpa_mint_browser_reuse", True))
+    recycle_every = int(cfg.get("cpa_mint_browser_recycle_every", 15) or 0)
+
+    # cookies: explicit arg > page export > none
+    use_cookies = cookies
+    if use_cookies is None and cookie_inject and page is not None:
+        use_cookies = export_cookies_from_page(page)
+    if not cookie_inject:
+        use_cookies = None
+    else:
+        # Always attach SSO cookie clones — register cookies alone often miss accounts.x.ai host
+        sso_val = (sso or "").strip()
+        if not sso_val and isinstance(use_cookies, list):
+            for c in use_cookies:
+                if isinstance(c, dict) and c.get("name") in ("sso", "sso-rw") and c.get("value"):
+                    sso_val = str(c.get("value"))
+                    break
+        if sso_val:
+            base = list(use_cookies) if isinstance(use_cookies, list) else []
+            for name in ("sso", "sso-rw"):
+                for dom in (".x.ai", "accounts.x.ai", ".accounts.x.ai", "auth.x.ai", "grok.com", ".grok.com"):
+                    base.append({
+                        "name": name,
+                        "value": sso_val,
+                        "domain": dom,
+                        "path": "/",
+                        "secure": True,
+                        "httpOnly": True,
+                    })
+            use_cookies = base
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    log(
+        f"[cpa] mint OIDC for {email} -> {out_dir} proxy={proxy or '(none)'} "
+        f"cookies={len(use_cookies) if isinstance(use_cookies, list) else (1 if use_cookies else 0)} "
+        f"reuse={reuse_browser}"
+    )
+
+    def _log(msg: str) -> None:
+        log(f"[cpa] {msg}")
+
+    result = mint_and_export(
+        email=email,
+        password=password,
+        auth_dir=out_dir,
+        page=None if force_standalone else page,
+        proxy=proxy or None,
+        headless=headless,
+        base_url=base_url,
+        probe=probe,
+        probe_chat=probe_chat,
+        browser_timeout_sec=timeout,
+        force_standalone=force_standalone,
+        cookies=use_cookies,
+        reuse_browser=reuse_browser,
+        recycle_every=recycle_every,
+        log=_log,
+    )
+
+    if result.get("ok") and result.get("path") and cfg.get("cpa_copy_to_hotload", False) and cpa_dir:
+        try:
+            cpa_dir.mkdir(parents=True, exist_ok=True)
+            src = Path(result["path"])
+            dst = cpa_dir / src.name
+            shutil.copy2(src, dst)
+            os.chmod(dst, 0o600)
+            result["cpa_path"] = str(dst)
+            log(f"[cpa] hotload copy -> {dst}")
+        except Exception as e:  # noqa: BLE001
+            log(f"[cpa] hotload copy failed: {e}")
+            result["cpa_copy_error"] = str(e)
+
+    if result.get("ok") and result.get("path") and cfg.get("cpa_management_upload_enabled", False):
+        try:
+            result["cpa_management_upload"] = upload_cpa_auth_file(
+                result["path"], cfg, log_callback=log
+            )
+        except Exception as e:  # noqa: BLE001
+            log(f"[cpa] management upload failed: {e}")
+            result["cpa_management_upload_error"] = str(e)
+
+    # failure log under register dir
+    if not result.get("ok"):
+        fail_path = out_dir / "cpa_auth_failed.txt"
+        with open(fail_path, "a", encoding="utf-8") as f:
+            f.write(f"{email}----{result.get('error') or 'unknown'}----{int(time.time())}\n")
+        if cfg.get("cpa_mint_required", False):
+            raise RuntimeError(f"CPA mint required but failed: {result.get('error')}")
+
+    return result
