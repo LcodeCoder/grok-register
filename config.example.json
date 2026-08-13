@@ -63,6 +63,8 @@
     "cpa_mint_browser_reuse": true,
 
     "show_tutorial_on_start": true,
+    "legal_ack": false,
+    "//legal_ack": "第一次启动须在程序里确认法律责任后才会写成 true",
     "ui_theme": "light",
     "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36"
 }

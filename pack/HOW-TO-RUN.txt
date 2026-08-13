@@ -1,3 +1,7 @@
+LEGAL: You are solely liable for illegal or abusive use.
+Misuse (ToS violations, selling accounts, fraud) is your responsibility.
+See LEGAL.md in the repository.
+
 grokLcode — how to run
 ======================
 

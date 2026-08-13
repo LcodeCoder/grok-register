@@ -72,6 +72,7 @@ DEFAULT_CONFIG = {
     "register_threads": 1,
     "thread_start_interval": 0.8,
     "show_tutorial_on_start": True,
+    "legal_ack": False,
     "cloudmail_url": "",
     "cloudmail_admin_email": "",
     "cloudmail_password": "",
@@ -5915,8 +5916,100 @@ class GrokRegisterGUI:
             pass
 
     def _maybe_show_tutorial_on_start(self):
+        if not bool(config.get("legal_ack", False)):
+            if not self._show_legal_ack():
+                try:
+                    self.root.destroy()
+                except Exception:
+                    pass
+                return
         if bool(config.get("show_tutorial_on_start", True)):
             self.show_tutorial()
+
+    def _show_legal_ack(self) -> bool:
+        result = {"ok": False}
+        win = ctk.CTkToplevel(self.root)
+        win.title("法律责任")
+        win.configure(fg_color=UI["bg"])
+        win.resizable(False, False)
+        self._center_window(win, 560, 420)
+        grabbed = False
+        try:
+            win.transient(self.root)
+            win.update_idletasks()
+            try:
+                win.deiconify()
+            except Exception:
+                pass
+            win.lift()
+            try:
+                win.wait_visibility()
+            except Exception:
+                pass
+            win.grab_set()
+            grabbed = True
+        except Exception:
+            pass
+        box = ctk.CTkFrame(
+            win, fg_color=UI["surface_raised"], border_width=1, border_color=UI["border"], corner_radius=R
+        )
+        box.pack(fill="both", expand=True, padx=16, pady=16)
+        box.grid_rowconfigure(1, weight=1)
+        box.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            box, text="法律责任", font=FONT_SECTION, text_color=UI["ink"], anchor="w"
+        ).grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 6))
+        ctk.CTkLabel(
+            box,
+            text=(
+                "使用本软件即表示你已阅读并接受以下条款。\n\n"
+                "胡乱使用、违规使用、违法使用，由你本人承担全部法律责任。"
+                "不是一句「免责」就能推给作者。\n\n"
+                "包括但不限于：违反 xAI / Grok / 邮箱服务商条款；"
+                "批量倒卖、出租账号；用于欺诈、绕过风控或任何违法犯罪。\n\n"
+                "作者、贡献者不为你的行为背书，也不代你担责。\n"
+                "不同意请点「拒绝并退出」，并删除本软件及全部导出文件。"
+            ),
+            font=FONT_UI,
+            text_color=UI["ink"],
+            justify="left",
+            wraplength=500,
+            anchor="w",
+        ).grid(row=1, column=0, sticky="nsew", padx=14, pady=(0, 8))
+        ops = ctk.CTkFrame(box, fg_color="transparent")
+        ops.grid(row=2, column=0, sticky="e", padx=14, pady=(0, 12))
+
+        def finish(ok: bool):
+            result["ok"] = ok
+            if grabbed:
+                try:
+                    win.grab_release()
+                except Exception:
+                    pass
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+        self._ghost_btn(ops, "拒绝并退出", lambda: finish(False), width=100, height=32).pack(
+            side="left", padx=(0, 8)
+        )
+        self._primary_btn(ops, "我已知悉并自行承担法律责任", lambda: finish(True), width=240, height=32).pack(
+            side="left"
+        )
+        win.protocol("WM_DELETE_WINDOW", lambda: finish(False))
+        win.bind("<Escape>", lambda _e: finish(False))
+        try:
+            win.focus_force()
+        except Exception:
+            pass
+        self.root.wait_window(win)
+        if not result["ok"]:
+            return False
+        config["legal_ack"] = True
+        save_config()
+        self.log("[*] 已确认：违规使用由本人承担法律责任")
+        return True
 
     def show_tutorial(self, chapter_id: str | None = None):
         if self._tutorial_window is not None:
@@ -6094,6 +6187,10 @@ class GrokRegisterGUI:
         if self.is_running:
             self.log("[!] 当前已有任务在运行")
             return
+        if not bool(config.get("legal_ack", False)):
+            if not self._show_legal_ack():
+                self.log("[!] 未确认法律责任，已取消注册")
+                return
         if int(getattr(self, "_cpa_jobs", 0) or 0) > 0:
             self.log("[!] 续期 / 探测还在进行，请稍后再注册")
             self._toast("请先等续期或探测结束", "warn")
