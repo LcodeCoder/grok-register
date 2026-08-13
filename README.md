@@ -239,4 +239,4 @@ emails_used.txt
 
 ## 友情链接
 
-- [新理想社区](https://linux.do)
+- [LINUX DO](https://linux.do) -- 新理想社区
