@@ -23,6 +23,9 @@ import random
 import re
 import string
 import json
+import urllib.error
+import urllib.parse
+import urllib.request
 
 import customtkinter as ctk
 from DrissionPage import Chromium, ChromiumOptions
@@ -30,7 +33,22 @@ from DrissionPage.errors import PageDisconnectedError
 from curl_cffi import requests
 
 
-CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+def _runtime_dir() -> str:
+    """Writable app dir: next to the exe when frozen, else this file's folder."""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def _bundle_dir() -> str:
+    """Read-only bundled assets (PyInstaller _MEIPASS)."""
+    meipass = getattr(sys, "_MEIPASS", "")
+    if getattr(sys, "frozen", False) and meipass:
+        return meipass
+    return _runtime_dir()
+
+
+CONFIG_FILE = os.path.join(_runtime_dir(), "config.json")
 
 DEFAULT_CONFIG = {
     "duckmail_api_key": "",
@@ -57,6 +75,11 @@ DEFAULT_CONFIG = {
     "cloudmail_url": "",
     "cloudmail_admin_email": "",
     "cloudmail_password": "",
+    "clash_api_base": "http://127.0.0.1:9097",
+    "clash_api_secret": "",
+    "clash_group": "",
+    "clash_random_enabled": False,
+    "clash_random_keyword": "",
 }
 
 config = DEFAULT_CONFIG.copy()
@@ -69,8 +92,8 @@ _cloudmail_public_token_lock = threading.Lock()
 
 # ── 邮箱追踪 ──
 
-_EMAILS_USED_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "emails_used.txt")
-_EMAILS_ERROR_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "emails_error.txt")
+_EMAILS_USED_FILE = os.path.join(_runtime_dir(), "emails_used.txt")
+_EMAILS_ERROR_FILE = os.path.join(_runtime_dir(), "emails_error.txt")
 _email_track_lock = threading.Lock()
 
 
@@ -109,8 +132,8 @@ def is_email_used(email: str) -> bool:
 PERF_FLAGS = {
     "fast": False,           # scale down human_sleep
     "sleep_scale": 1.0,      # multiply all human_sleep means
-    "skip_debug_io": False,  # skip dump_state / take_screenshot
-    "cookie_snapshot": True, # save_cookies_snapshot
+    "skip_debug_io": True,   # skip dump_state / take_screenshot (GUI 会卡)
+    "cookie_snapshot": False,
     "async_side_effects": True,  # grok2api / cookie snapshot in background
     "browser_reuse": True,   # clear_session instead of quit between accounts
     "browser_recycle_every": 25,  # full quit+recreate after N successful reuses
@@ -134,7 +157,7 @@ def configure_perf(**kwargs):
             PERF_FLAGS[k] = v
 
 
-_SCREENSHOT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "screenshots")
+_SCREENSHOT_DIR = os.path.join(_runtime_dir(), "screenshots")
 
 
 def dump_state(page, tag: str = ""):
@@ -194,7 +217,7 @@ def check_timeout(start_time: float):
 
 # ── 全量 cookie 保存 ──
 
-_COOKIE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cookies", "grok")
+_COOKIE_DIR = os.path.join(_runtime_dir(), "cookies", "grok")
 
 
 def save_cookies_snapshot(page, tag: str = "", email: str = ""):
@@ -230,7 +253,7 @@ def load_env():
     """从 .env 文件加载环境变量（零依赖）。
     只在 os.environ 中尚未设置该 KEY 时填入（真实环境变量优先）。
     """
-    env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    env_path = os.path.join(_runtime_dir(), ".env")
     if not os.path.isfile(env_path):
         return
     try:
@@ -281,6 +304,8 @@ def save_config():
 
 
 def ensure_stable_python_runtime():
+    if getattr(sys, "frozen", False):
+        return
     if sys.version_info < (3, 14) or os.environ.get("DPE_REEXEC_DONE") == "1":
         return
 
@@ -317,9 +342,15 @@ warn_runtime_compatibility()
 
 load_config()
 
-EXTENSION_PATH = os.path.abspath(
-    os.path.join(os.path.dirname(__file__), "turnstilePatch")
-)
+def _turnstile_dir() -> str:
+    for root in (_bundle_dir(), _runtime_dir()):
+        p = os.path.join(root, "turnstilePatch")
+        if os.path.isdir(p):
+            return os.path.abspath(p)
+    return os.path.abspath(os.path.join(_bundle_dir(), "turnstilePatch"))
+
+
+EXTENSION_PATH = _turnstile_dir()
 
 
 DUCKMAIL_API_BASE = "https://api.duckmail.sbs"
@@ -803,34 +834,142 @@ def _build_request_kwargs(**kwargs):
     return request_kwargs
 
 
-def http_get(url, **kwargs):
+_TLS_OR_PROXY_MARKERS = (
+    "curl: (35)",
+    "curl: (56)",
+    "curl: (7)",
+    "TLS connect error",
+    "OPENSSL_internal",
+    "Failed to perform",
+    "Could not connect to server",
+    "Connection refused",
+    "Proxy CONNECT aborted",
+    "tunnel connection failed",
+    "Max retries exceeded",
+    "Remote end closed connection",
+    "Unexpected EOF",
+)
+
+
+def _is_transport_error(exc):
+    err = str(exc)
+    if any(mark in err for mark in _TLS_OR_PROXY_MARKERS):
+        return True
+    return "127.0.0.1 port 789" in err
+
+
+def _skip_clash_proxy(url):
+    """Own mail/CPA APIs should not ride the Clash mixed port."""
     try:
-        return requests.get(url, **_build_request_kwargs(**kwargs))
-    except Exception as exc:
-        err = str(exc)
-        # 代理不可用时自动回退为直连，避免整个流程直接失败
-        if "127.0.0.1 port 7890" in err or "Could not connect to server" in err:
-            retry_kwargs = dict(kwargs)
-            retry_kwargs["proxies"] = {}
-            return requests.get(url, **_build_request_kwargs(**retry_kwargs))
-        raise
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+    except Exception:
+        return False
+    if host in {"127.0.0.1", "localhost", "::1"}:
+        return True
+    return host.endswith(".lcode.space") or host == "lcode.space"
+
+
+class _StdHttpResponse:
+    def __init__(self, status, body, headers=None, url=""):
+        self.status_code = int(status or 0)
+        self.content = body or b""
+        self.headers = headers or {}
+        self.url = url
+        self.text = self.content.decode("utf-8", errors="replace")
+
+    def json(self):
+        return json.loads(self.text)
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise Exception(f"HTTP {self.status_code}: {self.text[:300]}")
+
+
+def _stdlib_request(method, url, **kwargs):
+    timeout = kwargs.get("timeout", 15)
+    headers = dict(kwargs.get("headers") or {})
+    params = kwargs.get("params")
+    json_body = kwargs.get("json")
+    data = kwargs.get("data")
+    proxies = kwargs.get("proxies") or {}
+    if params:
+        qs = urllib.parse.urlencode(params, doseq=True)
+        url = f"{url}&{qs}" if "?" in url else f"{url}?{qs}"
+    body = None
+    if json_body is not None:
+        body = json.dumps(json_body).encode("utf-8")
+        headers.setdefault("Content-Type", "application/json")
+    elif isinstance(data, (bytes, bytearray)):
+        body = bytes(data)
+    elif isinstance(data, str):
+        body = data.encode("utf-8")
+    req = urllib.request.Request(url, data=body, method=str(method or "GET").upper(), headers=headers)
+    handler_proxies = {k: v for k, v in dict(proxies).items() if v}
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler(handler_proxies))
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return _StdHttpResponse(
+                getattr(resp, "status", 200),
+                resp.read(),
+                dict(resp.headers),
+                url,
+            )
+    except urllib.error.HTTPError as exc:
+        return _StdHttpResponse(exc.code, exc.read(), dict(exc.headers or {}), url)
+
+
+def _http_request(method, url, **kwargs):
+    last_exc = None
+    explicit = kwargs.pop("proxies") if "proxies" in kwargs else None
+    default_proxies = get_proxies()
+    # lcode 自家接口走 Cloudflare，stdlib/无指纹会被 403；优先 curl 直连，避开 Clash 随机节点的 TLS 35。
+    if explicit is not None:
+        engines = [("curl", explicit), ("curl", {}), ("stdlib", explicit), ("stdlib", {})]
+    elif _skip_clash_proxy(url):
+        engines = [("curl", {}), ("curl", default_proxies), ("stdlib", {}), ("stdlib", default_proxies)]
+    else:
+        engines = [("curl", default_proxies), ("curl", {}), ("stdlib", default_proxies), ("stdlib", {})]
+
+    seen = set()
+    for engine, proxies in engines:
+        key = (engine, tuple(sorted((proxies or {}).items())))
+        if key in seen:
+            continue
+        seen.add(key)
+        for attempt in range(2):
+            try:
+                built = _build_request_kwargs(**dict(kwargs, proxies=proxies))
+                if engine == "curl":
+                    resp = requests.get(url, **built) if method == "GET" else requests.post(url, **built)
+                else:
+                    resp = _stdlib_request(method, url, **built)
+                # Cloudflare 会拦无指纹客户端；换引擎再试
+                if engine == "stdlib" and getattr(resp, "status_code", 0) == 403:
+                    last_exc = Exception(f"HTTP 403 from stdlib {method} {url}")
+                    break
+                return resp
+            except Exception as exc:
+                last_exc = exc
+                if not _is_transport_error(exc):
+                    raise
+                if attempt == 0:
+                    time.sleep(0.25)
+    if last_exc:
+        raise last_exc
+    raise Exception(f"{method} {url} failed")
+
+
+def http_get(url, **kwargs):
+    return _http_request("GET", url, **kwargs)
 
 
 def http_post(url, **kwargs):
-    try:
-        return requests.post(url, **_build_request_kwargs(**kwargs))
-    except Exception as exc:
-        err = str(exc)
-        if "127.0.0.1 port 7890" in err or "Could not connect to server" in err:
-            retry_kwargs = dict(kwargs)
-            retry_kwargs["proxies"] = {}
-            return requests.post(url, **_build_request_kwargs(**retry_kwargs))
-        raise
+    return _http_request("POST", url, **kwargs)
 
 
 def raise_if_cancelled(cancel_callback=None):
     if cancel_callback and cancel_callback():
-        raise RegistrationCancelled("鐢ㄦ埛鍋滄娉ㄥ唽")
+        raise RegistrationCancelled("用户停止注册")
 
 
 def sleep_with_cancel(seconds, cancel_callback=None):
@@ -1040,7 +1179,7 @@ def yyds_create_account(address=None, domain=None, api_key=None, jwt=None):
     data = resp.json()
     if data.get("success"):
         return data.get("data", {})
-    raise Exception(f"YYDS 鍒涘缓閭澶辫触: {data}")
+    raise Exception(f"YYDS 创建邮箱失败: {data}")
 
 
 def yyds_get_token(address, api_key=None, jwt=None):
@@ -1058,7 +1197,7 @@ def yyds_get_token(address, api_key=None, jwt=None):
     data = resp.json()
     if data.get("success"):
         return data.get("data", {}).get("token")
-    raise Exception(f"YYDS 鑾峰彇token澶辫触: {data}")
+    raise Exception(f"YYDS 获取token失败: {data}")
 
 
 def yyds_get_messages(address, token=None, api_key=None, jwt=None):
@@ -1094,7 +1233,7 @@ def yyds_get_message_detail(message_id, token=None, api_key=None, jwt=None):
     data = resp.json()
     if data.get("success"):
         return data.get("data", {})
-    raise Exception(f"YYDS 鑾峰彇閭欢璇︽儏澶辫触: {data}")
+    raise Exception(f"YYDS 获取邮件详情失败: {data}")
 
 
 def yyds_generate_username(length=10):
@@ -1105,7 +1244,7 @@ def yyds_generate_username(length=10):
 def yyds_pick_domain(api_key=None, jwt=None):
     domains = yyds_get_domains(api_key=api_key, jwt=jwt)
     if not domains:
-        raise Exception("YYDS 娌℃湁杩斿洖浠讳綍鍙敤鍩熷悕")
+        raise Exception("YYDS 没有返回任何可用域名")
     private = [d for d in domains if d.get("isVerified") and not d.get("isPublic")]
     if private:
         return private[0]["domain"]
@@ -1115,7 +1254,7 @@ def yyds_pick_domain(api_key=None, jwt=None):
     verified = [d for d in domains if d.get("isVerified")]
     if verified:
         return verified[0]["domain"]
-    raise Exception("YYDS 鏃犲凡楠岃瘉鍩熷悕鍙敤")
+    raise Exception("YYDS 无已验证域名可用")
 
 
 def yyds_get_email_and_token(api_key=None, jwt=None):
@@ -1133,8 +1272,8 @@ def yyds_get_email_and_token(api_key=None, jwt=None):
     if not temp_token:
         temp_token = yyds_get_token(address, api_key=key, jwt=token)
     if not temp_token:
-        raise Exception("鑾峰彇 YYDS token 澶辫触")
-    print(f"[*] 宸插垱寤?YYDS 閭: {address}")
+        raise Exception("获取 YYDS token 失败")
+    print(f"[*] 已创建 YYDS 邮箱: {address}")
     return address, temp_token
 
 
@@ -1155,7 +1294,7 @@ def yyds_get_oai_code(
             messages = yyds_get_messages(address, token=token, jwt=jwt)
         except Exception as exc:
             if log_callback:
-                log_callback(f"[Debug] YYDS 鎷夊彇閭欢鍒楄〃澶辫触: {exc}")
+                log_callback(f"[Debug] YYDS 拉取邮件列表失败: {exc}")
             sleep_with_cancel(poll_interval, cancel_callback)
             continue
         for msg in messages:
@@ -1170,7 +1309,7 @@ def yyds_get_oai_code(
                 detail = yyds_get_message_detail(msg_id, token=token, jwt=jwt)
             except Exception as exc:
                 if log_callback:
-                    log_callback(f"[Debug] YYDS 鑾峰彇閭欢璇︽儏澶辫触: {exc}")
+                    log_callback(f"[Debug] YYDS 获取邮件详情失败: {exc}")
                 continue
             parts = []
             text_body = detail.get("text") or ""
@@ -1182,11 +1321,11 @@ def yyds_get_oai_code(
             combined = "\n".join(parts)
             subject = detail.get("subject", "")
             if log_callback:
-                log_callback(f"[Debug] YYDS 鏀跺埌閭欢: {subject}")
+                log_callback(f"[Debug] YYDS 收到邮件: {subject}")
             code = extract_verification_code(combined, subject)
             if code:
                 if log_callback:
-                    log_callback(f"[*] YYDS 浠庨偖浠朵腑鎻愬彇鍒伴獙璇佺爜: {code}")
+                    log_callback(f"[*] YYDS 从邮件中提取到验证码: {code}")
                 return code
         sleep_with_cancel(poll_interval, cancel_callback)
     raise Exception(f"YYDS 在 {timeout}s 内未收到验证码邮件")
@@ -1200,7 +1339,7 @@ def generate_username(length=10):
 def pick_domain(api_key=None):
     domains = get_domains(api_key=api_key)
     if not domains:
-        raise Exception("DuckMail 娌℃湁杩斿洖浠讳綍鍙敤鍩熷悕")
+        raise Exception("DuckMail 没有返回任何可用域名")
     private = [d for d in domains if d.get("ownerId")]
     verified_private = [d for d in private if d.get("isVerified")]
     if verified_private:
@@ -1208,7 +1347,7 @@ def pick_domain(api_key=None):
     public = [d for d in domains if d.get("isVerified")]
     if public:
         return public[0]["domain"]
-    raise Exception("DuckMail 鏃犲凡楠岃瘉鍩熷悕鍙敤")
+    raise Exception("DuckMail 无已验证域名可用")
 
 
 # ──────────────────────── CloudMail (maillab/cloud-mail) ────────────────────────
@@ -1475,7 +1614,7 @@ def get_email_and_token(api_key=None):
     create_account(address, password, api_key=key, expires_in=0)
     token = get_token(address, password)
     if not token:
-        raise Exception("鑾峰彇 DuckMail token 澶辫触")
+        raise Exception("获取 DuckMail token 失败")
     return address, token
 
 
@@ -1565,7 +1704,7 @@ def duckmail_get_oai_code(
             messages = get_messages(dev_token)
         except Exception as exc:
             if log_callback:
-                log_callback(f"[Debug] 鎷夊彇閭欢鍒楄〃澶辫触: {exc}")
+                log_callback(f"[Debug] 拉取邮件列表失败: {exc}")
             sleep_with_cancel(poll_interval, cancel_callback)
             continue
         for msg in messages:
@@ -1580,7 +1719,7 @@ def duckmail_get_oai_code(
                 detail = get_message_detail(dev_token, msg_id)
             except Exception as exc:
                 if log_callback:
-                    log_callback(f"[Debug] 鑾峰彇閭欢璇︽儏澶辫触: {exc}")
+                    log_callback(f"[Debug] 获取邮件详情失败: {exc}")
                 continue
             parts = []
             text_body = detail.get("text") or ""
@@ -1592,11 +1731,11 @@ def duckmail_get_oai_code(
             combined = "\n".join(parts)
             subject = detail.get("subject", "")
             if log_callback:
-                log_callback(f"[Debug] 鏀跺埌閭欢: {subject}")
+                log_callback(f"[Debug] 收到邮件: {subject}")
             code = extract_verification_code(combined, subject)
             if code:
                 if log_callback:
-                    log_callback(f"[*] 浠庨偖浠朵腑鎻愬彇鍒伴獙璇佺爜: {code}")
+                    log_callback(f"[*] 从邮件中提取到验证码: {code}")
                 return code
         sleep_with_cancel(poll_interval, cancel_callback)
     raise Exception(f"在 {timeout}s 内未收到验证码邮件")
@@ -1729,7 +1868,7 @@ def set_birth_date(session, log_callback=None):
         return res.status_code == 200
     except Exception as e:
         if log_callback:
-            log_callback(f"[set_birth_date] 寮傚父: {e}")
+            log_callback(f"[set_birth_date] 异常: {e}")
         return False
 
 
@@ -1751,7 +1890,7 @@ def set_tos_accepted(session, log_callback=None):
         return res.status_code == 200
     except Exception as e:
         if log_callback:
-            log_callback(f"[set_tos_accepted] 寮傚父: {e}")
+            log_callback(f"[set_tos_accepted] 异常: {e}")
         return False
 
 
@@ -1781,7 +1920,7 @@ def update_nsfw_settings(session, log_callback=None):
         return res.status_code == 200
     except Exception as e:
         if log_callback:
-            log_callback(f"[update_nsfw] 寮傚父: {e}")
+            log_callback(f"[update_nsfw] 异常: {e}")
         return False
 
 
@@ -1797,14 +1936,14 @@ def enable_nsfw_for_token(token, cf_clearance="", log_callback=None):
                 }
             )
             if not set_tos_accepted(session, log_callback):
-                return False, "set_tos_accepted 澶辫触!"
+                return False, "set_tos_accepted 失败!"
             if not set_birth_date(session, log_callback):
-                return False, "set_birth_date 澶辫触!"
+                return False, "set_birth_date 失败!"
             if not update_nsfw_settings(session, log_callback):
-                return False, "update_nsfw_settings 澶辫触!"
-            return True, "鎴愬姛寮€鍚疦SFW"
+                return False, "update_nsfw_settings 失败!"
+            return True, "成功开启NSFW"
     except Exception as e:
-        return False, f"寮傚父: {str(e)}"
+        return False, f"异常: {str(e)}"
 
 
 SIGNUP_URL = "https://accounts.x.ai/sign-up?redirect=grok-com"
@@ -2010,9 +2149,9 @@ def fill_email_and_submit(timeout=15, log_callback=None, cancel_callback=None):
     check_timeout(time.time())
     email, dev_token = get_email_and_token()
     if not email or not dev_token:
-        raise Exception("鑾峰彇閭澶辫触")
+        raise Exception("获取邮箱失败")
     if log_callback:
-        log_callback(f"[*] 宸插垱寤洪偖绠? {email}")
+        log_callback(f"[*] 已创建邮箱: {email}")
     deadline = time.time() + timeout
     while time.time() < deadline:
         raise_if_cancelled(cancel_callback)
@@ -3025,54 +3164,211 @@ def login_and_get_sso(email, password, log_callback=None, cancel_callback=None):
     sso = wait_for_sso_cookie(timeout=120, log_callback=log_callback, cancel_callback=cancel_callback)
     return sso
 
-# ── UI theme (dark console) ──
-# Seed hue ~294° violet → primary indigo-violet; pure near-black canvas.
-UI = {
-    "bg": "#0B0B0F",
-    "surface": "#12121A",
-    "surface2": "#181822",
-    "border": "#262633",
-    "ink": "#ECECF1",
-    "muted": "#8B8B9A",
-    "primary": "#7C6CF0",
-    "primary_hover": "#6A5AE0",
-    "primary_dim": "#3D3480",
-    "accent": "#2DD4BF",
-    "success": "#34D399",
-    "warn": "#FBBF24",
-    "error": "#F87171",
-    "info": "#60A5FA",
-    "cpa": "#C084FC",
-    "thread": "#A78BFA",
-    "time": "#6B6B7B",
-    "log_bg": "#09090D",
-    "chip_idle": "#1A1A24",
-    "chip_run": "#1A2744",
-    "chip_ok": "#0F2A1F",
-    "chip_err": "#2A1216",
+# ── UI theme (aligned with grok-register-panel Hallmark workbench) ──
+R = 2
+THEMES = {
+    "light": {
+        "bg": "#E8F2FA",
+        "surface": "#D5E7F5",
+        "surface2": "#E3F0F9",
+        "surface_raised": "#F6FBFE",
+        "border": "#B4D0E6",
+        "border_strong": "#6A96B8",
+        "ink": "#16324A",
+        "muted": "#4E6F88",
+        "primary": "#1D6FA8",
+        "primary_hover": "#185C8C",
+        "primary_ink": "#FFFFFF",
+        "primary_dim": "#C5DDF0",
+        "accent": "#2B8BC6",
+        "accent_hover": "#2276AA",
+        "accent_ink": "#FFFFFF",
+        "success": "#1F8A64",
+        "warn": "#B8860B",
+        "error": "#C44747",
+        "info": "#2B6B8F",
+        "cpa": "#1D6FA8",
+        "thread": "#4E6F88",
+        "time": "#6A8499",
+        "log_bg": "#12263A",
+        "log_ink": "#D7E7F3",
+        "log_ok": "#69C493",
+        "log_err": "#F27C71",
+        "log_warn": "#D7AE58",
+        "log_cpa": "#7EC8F0",
+        "log_step": "#E8F4FC",
+        "chip_idle": "#E3F0F9",
+        "chip_run": "#D5E7F5",
+        "chip_ok": "#D4EEE4",
+        "chip_err": "#F6DADA",
+        "button": "#F6FBFE",
+        "button_hover": "#D5E7F5",
+        "row_hover": "#F6FBFE",
+        "toast_bg": "#16324A",
+        "toast_ink": "#F6FBFE",
+        "focus": "#2B8BC6",
+        "mode": "light",
+    },
+    "dark": {
+        "bg": "#0F1A24",
+        "surface": "#162533",
+        "surface2": "#13202C",
+        "surface_raised": "#1B2C3C",
+        "border": "#2C455A",
+        "border_strong": "#4D6D86",
+        "ink": "#E6F1F8",
+        "muted": "#8AA6BB",
+        "primary": "#3A9AD4",
+        "primary_hover": "#2E86BB",
+        "primary_ink": "#0F1A24",
+        "primary_dim": "#243848",
+        "accent": "#4AADE0",
+        "accent_hover": "#6CC0EA",
+        "accent_ink": "#0F1A24",
+        "success": "#69C493",
+        "warn": "#D7AE58",
+        "error": "#F27C71",
+        "info": "#A9D4EC",
+        "cpa": "#4AADE0",
+        "thread": "#8AA6BB",
+        "time": "#6E8BA0",
+        "log_bg": "#0B141C",
+        "log_ink": "#D7E7F3",
+        "log_ok": "#69C493",
+        "log_err": "#F27C71",
+        "log_warn": "#D7AE58",
+        "log_cpa": "#7EC8F0",
+        "log_step": "#E6F1F8",
+        "chip_idle": "#13202C",
+        "chip_run": "#1B2C3C",
+        "chip_ok": "#163028",
+        "chip_err": "#2A1B1A",
+        "button": "#1B2C3C",
+        "button_hover": "#243848",
+        "row_hover": "#243848",
+        "toast_bg": "#E6F1F8",
+        "toast_ink": "#0F1A24",
+        "focus": "#4AADE0",
+        "mode": "dark",
+    },
 }
+UI: dict = {}
 
-FONT_UI = ("Segoe UI", 13)
-FONT_UI_SM = ("Segoe UI", 12)
-FONT_UI_BOLD = ("Segoe UI", 13, "bold")
-FONT_TITLE = ("Segoe UI", 18, "bold")
-FONT_SECTION = ("Segoe UI", 12, "bold")
+
+def apply_ui_theme(name: str) -> str:
+    key = "dark" if str(name or "").strip().lower() == "dark" else "light"
+    UI.clear()
+    UI.update(THEMES[key])
+    return key
+
+
+apply_ui_theme("light")
+
+FONT_UI = ("Microsoft YaHei UI", 13)
+FONT_UI_SM = ("Microsoft YaHei UI", 12)
+FONT_UI_BOLD = ("Microsoft YaHei UI", 13, "bold")
+FONT_TITLE = ("Microsoft YaHei UI", 16, "bold")
+FONT_PAGE = ("Microsoft YaHei UI", 22, "bold")
+FONT_SECTION = ("Microsoft YaHei UI", 13, "bold")
 FONT_MONO = ("Cascadia Mono", 12)
 FONT_MONO_SM = ("Cascadia Mono", 11)
-FONT_STAT = ("Segoe UI", 22, "bold")
-FONT_STAT_LABEL = ("Segoe UI", 11)
+FONT_STAT = ("Microsoft YaHei UI", 20, "bold")
+FONT_STAT_LABEL = ("Microsoft YaHei UI", 11)
+FONT_HINT = ("Microsoft YaHei UI", 11)
+
+
+def _project_root() -> str:
+    return _runtime_dir()
+
+
+def _load_registered_accounts() -> list:
+    """Aggregate email----password----sso from accounts_cli.txt + accounts_*.txt."""
+    try:
+        from cpa_xai.accounts import load_registered_accounts
+
+        return [
+            {"email": a.email, "password": a.password, "sso": a.sso}
+            for a in load_registered_accounts(_project_root())
+        ]
+    except Exception as e:
+        print(f"[gui] load accounts failed: {e}", flush=True)
+        return []
+
+
+_cpa_status_cache: dict = {"key": None, "map": {}}
+
+
+def _cpa_status_map() -> dict:
+    """email.lower() -> expired|valid. Cached by auth-dir mtime + file count."""
+    d = _resolve_cpa_auth_dir()
+    try:
+        names = [n for n in os.listdir(d) if n.startswith("xai-") and n.endswith(".json")]
+        file_mtime = 0.0
+        for n in names:
+            try:
+                file_mtime = max(file_mtime, os.path.getmtime(os.path.join(d, n)))
+            except OSError:
+                pass
+        key = (d, file_mtime, len(names))
+    except Exception:
+        key = (d, 0, 0)
+        names = []
+    if _cpa_status_cache.get("key") == key:
+        return _cpa_status_cache["map"]
+    out = {}
+    try:
+        import cpa_export
+
+        for row in cpa_export.list_local_cpa_status(config):
+            email = str(row.get("email") or "").strip().lower()
+            if email:
+                out[email] = "expired" if row.get("expired") else "valid"
+    except Exception:
+        for fn in names:
+            out[fn[4:-5].lower()] = "valid"
+    _cpa_status_cache["key"] = key
+    _cpa_status_cache["map"] = out
+    return out
+
+
+def _resolve_cpa_auth_dir() -> str:
+    raw = str(config.get("cpa_auth_dir") or "./cpa_auths").strip()
+    p = os.path.expanduser(raw)
+    if not os.path.isabs(p):
+        p = os.path.join(_project_root(), p)
+    return p
+
+
+def _existing_cpa_emails() -> set:
+    """Lowercased emails that already have a xai-*.json in the CPA auth dir."""
+    try:
+        from cpa_xai import existing_cpa_emails
+
+        return existing_cpa_emails(_resolve_cpa_auth_dir())
+    except Exception:
+        d = _resolve_cpa_auth_dir()
+        out: set = set()
+        try:
+            for fn in os.listdir(d):
+                if fn.startswith("xai-") and fn.endswith(".json"):
+                    out.add(fn[len("xai-") : -len(".json")].lower())
+        except Exception:
+            pass
+        return out
 
 
 class GrokRegisterGUI:
-    """Dark console GUI — config left, live colorized log right."""
+    """Workbench GUI — config / accounts / live log, panel-aligned theme."""
 
     def __init__(self, root: ctk.CTk):
+        load_config()
+        self._theme = apply_ui_theme(str(config.get("ui_theme") or "light"))
         self.root = root
-        self.root.title("Grok 注册机")
-        self.root.geometry("1180x820")
-        self.root.minsize(1020, 700)
-        ctk.set_appearance_mode("dark")
-        ctk.set_default_color_theme("dark-blue")
+        self.root.title("grokLcode")
+        self.root.geometry("1280x840")
+        self.root.minsize(960, 700)
+        ctk.set_appearance_mode(UI["mode"])
+        ctk.set_default_color_theme("green")
         self.root.configure(fg_color=UI["bg"])
 
         self.is_running = False
@@ -3086,27 +3382,48 @@ class GrokRegisterGUI:
         self.stats_lock = threading.Lock()
         self._tutorial_window = None
         self._log_line_count = 0
+        self._acct_probe: dict = {}
+        self._probe_stop = False
+        self._acct_dirty = True
+        self._search_job = None
+        self._clash_groups = []
+        self._clash_switch_lock = threading.Lock()
+        self._toast_job = None
+        self._toast_bar = None
+        self._detail_windows: dict[str, object] = {}
+        self._busy_emails: set[str] = set()
+        self._cpa_jobs = 0
 
         self.setup_ui()
-        self.root.after(80, self._drain_ui_queue)
+        self._bind_global_keys()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_app_close)
+        self.root.after(50, self._drain_ui_queue)
         self.root.after(200, self._maybe_show_tutorial_on_start)
 
-    def _section(self, parent, title: str) -> ctk.CTkFrame:
+    def _section(self, parent, title: str, hint: str = "") -> ctk.CTkFrame:
         box = ctk.CTkFrame(
             parent,
-            fg_color=UI["surface"],
+            fg_color=UI["surface_raised"],
             border_width=1,
             border_color=UI["border"],
-            corner_radius=10,
+            corner_radius=R,
         )
         box.pack(fill="x", pady=(0, 10))
         ctk.CTkLabel(
             box,
             text=title,
             font=FONT_SECTION,
-            text_color=UI["muted"],
+            text_color=UI["ink"],
             anchor="w",
-        ).pack(fill="x", padx=14, pady=(12, 6))
+        ).pack(fill="x", padx=14, pady=(12, 2 if hint else 6))
+        if hint:
+            ctk.CTkLabel(
+                box,
+                text=hint,
+                font=FONT_HINT,
+                text_color=UI["muted"],
+                anchor="w",
+            ).pack(fill="x", padx=14, pady=(0, 6))
         body = ctk.CTkFrame(box, fg_color="transparent")
         body.pack(fill="both", expand=True, padx=12, pady=(0, 12))
         return body
@@ -3115,10 +3432,10 @@ class GrokRegisterGUI:
         kw = dict(
             textvariable=textvariable,
             font=FONT_UI,
-            height=32,
-            corner_radius=8,
+            height=38,
+            corner_radius=R,
             border_width=1,
-            border_color=UI["border"],
+            border_color=UI["border_strong"],
             fg_color=UI["surface2"],
             text_color=UI["ink"],
             placeholder_text_color=UI["muted"],
@@ -3127,7 +3444,23 @@ class GrokRegisterGUI:
             kw["show"] = show
         if placeholder:
             kw["placeholder_text"] = placeholder
-        return ctk.CTkEntry(parent, **kw)
+        ent = ctk.CTkEntry(parent, **kw)
+
+        def _focus_in(_e=None):
+            try:
+                ent.configure(border_color=UI["focus"])
+            except Exception:
+                pass
+
+        def _focus_out(_e=None):
+            try:
+                ent.configure(border_color=UI["border_strong"])
+            except Exception:
+                pass
+
+        ent.bind("<FocusIn>", _focus_in)
+        ent.bind("<FocusOut>", _focus_out)
+        return ent
 
     def _combo(self, parent, variable, values, width=140):
         return ctk.CTkComboBox(
@@ -3135,15 +3468,15 @@ class GrokRegisterGUI:
             variable=variable,
             values=values,
             width=width,
-            height=32,
-            corner_radius=8,
+            height=38,
+            corner_radius=R,
             border_width=1,
-            border_color=UI["border"],
+            border_color=UI["border_strong"],
             fg_color=UI["surface2"],
             button_color=UI["primary_dim"],
-            button_hover_color=UI["primary"],
-            dropdown_fg_color=UI["surface2"],
-            dropdown_hover_color=UI["primary_dim"],
+            button_hover_color=UI["accent"],
+            dropdown_fg_color=UI["surface_raised"],
+            dropdown_hover_color=UI["surface"],
             text_color=UI["ink"],
             font=FONT_UI,
             state="readonly",
@@ -3156,12 +3489,199 @@ class GrokRegisterGUI:
             variable=variable,
             font=FONT_UI_SM,
             text_color=UI["ink"],
+            fg_color=UI["accent"],
+            hover_color=UI["accent_hover"],
+            border_color=UI["border_strong"],
+            checkmark_color=UI["accent_ink"],
+            corner_radius=R,
+        )
+
+    def _ghost_btn(self, parent, text, command, width=72, height=30):
+        return ctk.CTkButton(
+            parent,
+            text=text,
+            width=width,
+            height=height,
+            corner_radius=R,
+            fg_color=UI["button"],
+            hover_color=UI["button_hover"],
+            text_color=UI["ink"],
+            border_width=1,
+            border_color=UI["border_strong"],
+            font=FONT_UI_SM,
+            command=command,
+        )
+
+    def _tk_btn(self, parent, text, command, *, primary=False, danger=False, width=56, height=26):
+        """Native Tk button — much cheaper than CTkButton in long lists."""
+        if danger:
+            bg, fg, active, active_fg = UI["chip_err"], UI["error"], UI["error"], UI["primary_ink"]
+        elif primary:
+            bg, fg, active, active_fg = UI["primary"], UI["primary_ink"], UI["primary_hover"], UI["primary_ink"]
+        else:
+            bg, fg, active, active_fg = UI["button"], UI["ink"], UI["button_hover"], UI["ink"]
+        btn = tk.Button(
+            parent,
+            text=text,
+            command=command,
+            font=FONT_UI_SM,
+            width=max(4, width // 10),
+            bg=bg,
+            fg=fg,
+            activebackground=active,
+            activeforeground=active_fg,
+            relief="flat",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=UI["error"] if danger else UI["border"],
+            cursor="hand2",
+            padx=8,
+            pady=2,
+        )
+        return btn
+
+    def _primary_btn(self, parent, text, command, width=84, height=30):
+        return ctk.CTkButton(
+            parent,
+            text=text,
+            width=width,
+            height=height,
+            corner_radius=R,
             fg_color=UI["primary"],
             hover_color=UI["primary_hover"],
-            border_color=UI["border"],
-            checkmark_color=UI["ink"],
-            corner_radius=6,
+            text_color=UI["primary_ink"],
+            border_width=0,
+            font=FONT_UI_SM,
+            command=command,
         )
+
+    def _center_window(self, win, width: int, height: int):
+        try:
+            self.root.update_idletasks()
+            px = int(self.root.winfo_rootx())
+            py = int(self.root.winfo_rooty())
+            pw = int(self.root.winfo_width())
+            ph = int(self.root.winfo_height())
+            x = px + max(12, (pw - width) // 2)
+            y = py + max(12, (ph - height) // 2)
+            win.geometry(f"{width}x{height}+{x}+{y}")
+        except Exception:
+            win.geometry(f"{width}x{height}")
+
+    def _bind_global_keys(self):
+        root = self.root
+        root.bind_all("<F1>", lambda _e: self.show_tutorial())
+        root.bind_all("<Control-Key-1>", lambda _e: self._select_tab("config"))
+        root.bind_all("<Control-Key-2>", lambda _e: self._select_tab("accounts"))
+        root.bind_all("<Control-Key-3>", lambda _e: self._select_tab("log"))
+        root.bind_all("<Control-f>", lambda _e: self._focus_account_search())
+        root.bind_all("<Control-F>", lambda _e: self._focus_account_search())
+        root.bind("<Escape>", self._on_escape)
+
+    def _focus_account_search(self):
+        self._select_tab("accounts")
+        entry = getattr(self, "acct_search_entry", None)
+        if entry is not None:
+            try:
+                entry.focus_set()
+            except Exception:
+                pass
+        return "break"
+
+    def _on_escape(self, _e=None):
+        if getattr(self, "_tab_current", "") == "accounts":
+            var = getattr(self, "acct_search_var", None)
+            if var is not None and str(var.get() or "").strip():
+                var.set("")
+                return "break"
+        return None
+
+    def _on_app_close(self):
+        if self.is_running:
+            if not self._ask_confirm(
+                "退出",
+                "注册还在跑。确定停止并退出？",
+                ok_text="退出",
+                danger=True,
+            ):
+                return
+            self.stop_requested = True
+        try:
+            if self._tutorial_window is not None and self._tutorial_window.winfo_exists():
+                self._tutorial_window.destroy()
+        except Exception:
+            pass
+        self._hide_toast()
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+
+    def _hide_toast(self):
+        job = getattr(self, "_toast_job", None)
+        if job is not None:
+            try:
+                self.root.after_cancel(job)
+            except Exception:
+                pass
+        self._toast_job = None
+        bar = getattr(self, "_toast_bar", None)
+        if bar is not None:
+            try:
+                bar.destroy()
+            except Exception:
+                pass
+        self._toast_bar = None
+
+    def _toast(self, text: str, kind: str = "ok"):
+        if threading.current_thread() is not threading.main_thread():
+            self.root.after(0, lambda t=text, k=kind: self._toast(t, k))
+            return
+        self._hide_toast()
+        color = {
+            "ok": UI["success"],
+            "err": UI["error"],
+            "warn": UI["warn"],
+            "info": UI["info"],
+        }.get(kind, UI["info"])
+        bar = ctk.CTkFrame(
+            self.root,
+            fg_color=UI["toast_bg"],
+            border_width=1,
+            border_color=color,
+            corner_radius=R,
+        )
+        ctk.CTkLabel(
+            bar,
+            text=text,
+            font=FONT_UI_SM,
+            text_color=UI["toast_ink"],
+            padx=4,
+        ).pack(side="left", padx=12, pady=8)
+        bar.place(relx=1.0, rely=1.0, x=-22, y=-22, anchor="se")
+        self._toast_bar = bar
+        self._toast_job = self.root.after(2400, self._hide_toast)
+
+    def _on_acct_wheel(self, event):
+        canvas = getattr(self, "acct_canvas", None)
+        if canvas is None:
+            return
+        try:
+            canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+        except Exception:
+            pass
+        return "break"
+
+    def _bind_acct_wheel(self, widget):
+        try:
+            widget.bind("<MouseWheel>", self._on_acct_wheel)
+        except Exception:
+            return
+        try:
+            for child in widget.winfo_children():
+                self._bind_acct_wheel(child)
+        except Exception:
+            pass
 
     def _stat_card(self, parent, title: str, var: tk.StringVar, color: str) -> ctk.CTkFrame:
         card = ctk.CTkFrame(
@@ -3169,7 +3689,7 @@ class GrokRegisterGUI:
             fg_color=UI["surface"],
             border_width=1,
             border_color=UI["border"],
-            corner_radius=10,
+            corner_radius=0,
         )
         ctk.CTkLabel(
             card, text=title, font=FONT_STAT_LABEL, text_color=UI["muted"], anchor="w"
@@ -3181,14 +3701,22 @@ class GrokRegisterGUI:
 
     def setup_ui(self):
         load_config()
+        self._theme = apply_ui_theme(str(config.get("ui_theme") or self._theme or "light"))
+        ctk.set_appearance_mode(UI["mode"])
+        self.root.configure(fg_color=UI["bg"])
 
-        top = ctk.CTkFrame(self.root, fg_color=UI["bg"], height=56)
-        top.pack(fill="x", padx=18, pady=(16, 8))
+        top = ctk.CTkFrame(self.root, fg_color=UI["bg"], height=58)
+        top.pack(fill="x", padx=24, pady=(14, 4))
         top.pack_propagate(False)
 
+        brand = ctk.CTkFrame(top, fg_color="transparent")
+        brand.pack(side="left")
         ctk.CTkLabel(
-            top, text="Grok 注册机", font=FONT_TITLE, text_color=UI["ink"]
+            brand, text="grokLcode", font=FONT_TITLE, text_color=UI["ink"]
         ).pack(side="left")
+        ctk.CTkLabel(
+            brand, text="■", font=("Segoe UI", 8), text_color=UI["accent"]
+        ).pack(side="left", padx=(8, 0), pady=(5, 0))
 
         self.status_chip = ctk.CTkLabel(
             top,
@@ -3196,52 +3724,193 @@ class GrokRegisterGUI:
             font=FONT_UI_SM,
             text_color=UI["success"],
             fg_color=UI["chip_ok"],
-            corner_radius=999,
+            corner_radius=R,
             height=26,
         )
         self.status_chip.pack(side="left", padx=(14, 0))
-
-        self.help_btn = ctk.CTkButton(
+        ctk.CTkLabel(
             top,
-            text="教程",
-            width=72,
-            height=32,
-            corner_radius=8,
-            fg_color=UI["surface2"],
-            hover_color=UI["border"],
-            text_color=UI["ink"],
-            border_width=1,
-            border_color=UI["border"],
-            font=FONT_UI_SM,
-            command=self.show_tutorial,
-        )
+            text="F1 教程   Ctrl+1 配置   Ctrl+2 账号   Ctrl+3 日志",
+            font=FONT_HINT,
+            text_color=UI["muted"],
+        ).pack(side="left", padx=(16, 0))
+
+        self.help_btn = self._ghost_btn(top, "教程", self.show_tutorial, width=68, height=30)
         self.help_btn.pack(side="right")
 
-        body = ctk.CTkFrame(self.root, fg_color="transparent")
-        body.pack(fill="both", expand=True, padx=18, pady=(0, 14))
-        body.grid_columnconfigure(0, weight=0, minsize=420)
-        body.grid_columnconfigure(1, weight=1)
-        body.grid_rowconfigure(0, weight=1)
-
-        left = ctk.CTkScrollableFrame(
-            body,
-            fg_color="transparent",
-            width=430,
-            scrollbar_button_color=UI["border"],
-            scrollbar_button_hover_color=UI["primary_dim"],
+        theme_box = ctk.CTkFrame(
+            top,
+            fg_color=UI["surface2"],
+            border_width=1,
+            border_color=UI["border"],
+            corner_radius=R,
         )
-        left.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
+        theme_box.pack(side="right", padx=(0, 8))
+        self.theme_light_btn = ctk.CTkButton(
+            theme_box,
+            text="浅色",
+            width=44,
+            height=24,
+            corner_radius=1,
+            fg_color=(UI["accent"] if self._theme == "light" else "transparent"),
+            hover_color=UI["button_hover"],
+            text_color=(UI["accent_ink"] if self._theme == "light" else UI["muted"]),
+            font=FONT_UI_SM,
+            command=lambda: self._set_theme("light"),
+        )
+        self.theme_light_btn.pack(side="left", padx=2, pady=2)
+        self.theme_dark_btn = ctk.CTkButton(
+            theme_box,
+            text="深色",
+            width=44,
+            height=24,
+            corner_radius=1,
+            fg_color=(UI["accent"] if self._theme == "dark" else "transparent"),
+            hover_color=UI["button_hover"],
+            text_color=(UI["accent_ink"] if self._theme == "dark" else UI["muted"]),
+            font=FONT_UI_SM,
+            command=lambda: self._set_theme("dark"),
+        )
+        self.theme_dark_btn.pack(side="left", padx=(0, 2), pady=2)
 
-        right = ctk.CTkFrame(body, fg_color="transparent")
-        right.grid(row=0, column=1, sticky="nsew")
+        page = ctk.CTkFrame(self.root, fg_color="transparent")
+        page.pack(fill="both", expand=True, padx=24, pady=(2, 18))
+        page.grid_rowconfigure(1, weight=1)
+        page.grid_columnconfigure(0, weight=1)
+
+        heading = ctk.CTkFrame(page, fg_color="transparent")
+        heading.grid(row=0, column=0, sticky="ew", pady=(0, 14))
+        heading.grid_columnconfigure(0, weight=1)
+        titles = ctk.CTkFrame(heading, fg_color="transparent")
+        titles.grid(row=0, column=0, sticky="w")
+        self.page_title_var = tk.StringVar(value="注册控制台")
+        self.page_sub_var = tk.StringVar(value="邮箱、Clash 节点、CPA 导出")
+        ctk.CTkLabel(
+            titles, textvariable=self.page_title_var, font=FONT_PAGE, text_color=UI["ink"], anchor="w"
+        ).pack(anchor="w")
+        ctk.CTkLabel(
+            titles, textvariable=self.page_sub_var, font=FONT_UI_SM, text_color=UI["muted"], anchor="w"
+        ).pack(anchor="w", pady=(4, 0))
+
+        switcher = ctk.CTkFrame(
+            heading,
+            fg_color=UI["surface2"],
+            border_width=1,
+            border_color=UI["border"],
+            corner_radius=R,
+        )
+        switcher.grid(row=0, column=1, sticky="e")
+
+        self._tab_btns: list[ctk.CTkButton] = []
+        self._tab_frames: dict[str, ctk.CTkFrame] = {}
+        self._tab_current = None
+
+        content = ctk.CTkFrame(page, fg_color="transparent")
+        content.grid(row=1, column=0, sticky="nsew")
+        content.grid_rowconfigure(0, weight=1)
+        content.grid_columnconfigure(0, weight=1)
+
+        tab_config = self._tab_defs()
+        for i, (key, label, builder) in enumerate(tab_config):
+            btn = ctk.CTkButton(
+                switcher,
+                text=label,
+                width=72,
+                height=30,
+                corner_radius=1,
+                fg_color="transparent",
+                hover_color=UI["button_hover"],
+                text_color=UI["muted"],
+                border_width=0,
+                font=FONT_UI_SM,
+                command=lambda k=key: self._select_tab(k),
+            )
+            btn.pack(side="left", padx=(2 if i == 0 else 0, 2), pady=2)
+            self._tab_btns.append(btn)
+
+            frame = ctk.CTkFrame(content, fg_color="transparent")
+            frame.grid(row=0, column=0, sticky="nsew")
+            self._tab_frames[key] = (frame, builder)
+            try:
+                builder(frame)
+            except Exception as e:
+                print(f"[gui] tab {key} build failed: {e}", flush=True)
+
+        first_key = tab_config[0][0] if tab_config else None
+        if first_key is not None:
+            self._select_tab(first_key)
+
+    def _tab_defs(self):
+        """Ordered list of (key, label, builder) for each tab."""
+        return [
+            ("config", "配置", self._build_config_tab),
+            ("accounts", "账号", self._build_accounts_tab),
+            ("log", "日志", self._build_log_tab),
+        ]
+
+    def _select_tab(self, key: str):
+        titles = {
+            "config": ("注册控制台", "邮箱后端、代理、CPA。开始/停止钉在本页底部。"),
+            "accounts": ("账号", "点邮箱看密码；模型 / 测试 / 续期 / 补传 / 删除。Ctrl+F 搜索。"),
+            "log": ("实时日志", "时间 · 线程 · 级别 · 正文。停在底部会跟随新行。"),
+        }
+        title, sub = titles.get(key, ("grokLcode", ""))
+        if hasattr(self, "page_title_var"):
+            self.page_title_var.set(title)
+            self.page_sub_var.set(sub)
+        for k, (frame, _builder) in self._tab_frames.items():
+            if k == key:
+                frame.grid()
+            else:
+                frame.grid_remove()
+        self._tab_current = key
+        for i, (k, _label, _builder) in enumerate(self._tab_defs()):
+            active = k == key
+            try:
+                self._tab_btns[i].configure(
+                    fg_color=(UI["accent"] if active else "transparent"),
+                    text_color=(UI["accent_ink"] if active else UI["muted"]),
+                )
+            except Exception:
+                pass
+        try:
+            if key == "accounts" and getattr(self, "_acct_dirty", True):
+                self.refresh_accounts_list()
+        except Exception:
+            pass
+
+    # ── 配置 tab（原 _build_left 的内容） ──
+    def _build_config_tab(self, parent):
+        parent.grid_rowconfigure(0, weight=1)
+        parent.grid_columnconfigure(0, weight=1)
+        left = ctk.CTkScrollableFrame(
+            parent,
+            fg_color="transparent",
+            scrollbar_button_color=UI["border"],
+            scrollbar_button_hover_color=UI["accent"],
+        )
+        left.grid(row=0, column=0, sticky="nsew")
+        self._build_left(left)
+        self._build_run_bar(parent)
+
+    # ── 账号列表 tab（原 _build_middle 的内容） ──
+    def _build_accounts_tab(self, parent):
+        middle = ctk.CTkFrame(parent, fg_color="transparent")
+        middle.pack(fill="both", expand=True)
+        middle.grid_rowconfigure(0, weight=1)
+        middle.grid_columnconfigure(0, weight=1)
+        self._build_middle(middle)
+
+    # ── 日志 tab（原 _build_right 的内容） ──
+    def _build_log_tab(self, parent):
+        right = ctk.CTkFrame(parent, fg_color="transparent")
+        right.pack(fill="both", expand=True)
         right.grid_rowconfigure(1, weight=1)
         right.grid_columnconfigure(0, weight=1)
-
-        self._build_left(left)
         self._build_right(right)
 
     def _build_left(self, parent):
-        run_body = self._section(parent, "运行")
+        run_body = self._section(parent, "运行", "数量、并发、代理。开始按钮在本页最底下，不用往回翻。")
         run_body.grid_columnconfigure(1, weight=1)
         run_body.grid_columnconfigure(3, weight=1)
 
@@ -3286,16 +3955,77 @@ class GrokRegisterGUI:
         self.proxy_entry = self._entry(run_body, self.proxy_var, placeholder="http://127.0.0.1:7890")
         self.proxy_entry.grid(row=2, column=1, columnspan=3, sticky="ew", pady=5)
 
+        clash_body = self._section(parent, "Clash 节点", "先刷新，再切节点。随机切换必须填关键字。")
+        clash_body.grid_columnconfigure(1, weight=1)
+        self.clash_api_base_var = tk.StringVar(value=str(config.get("clash_api_base", "http://127.0.0.1:9097")))
+        self.clash_api_secret_var = tk.StringVar(value=str(config.get("clash_api_secret", "")))
+        self.clash_group_var = tk.StringVar(value=str(config.get("clash_group", "")))
+        self.clash_node_var = tk.StringVar(value="")
+        self.clash_status_var = tk.StringVar(value="未连接 Clash API")
+
+        ctk.CTkLabel(clash_body, text="API", font=FONT_UI_SM, text_color=UI["muted"]).grid(
+            row=0, column=0, sticky="w", pady=5, padx=(0, 8)
+        )
+        self.clash_api_entry = self._entry(
+            clash_body, self.clash_api_base_var, placeholder="http://127.0.0.1:9097"
+        )
+        self.clash_api_entry.grid(row=0, column=1, sticky="ew", pady=5)
+        ctk.CTkLabel(clash_body, text="密钥", font=FONT_UI_SM, text_color=UI["muted"]).grid(
+            row=1, column=0, sticky="w", pady=5, padx=(0, 8)
+        )
+        self.clash_secret_entry = self._entry(clash_body, self.clash_api_secret_var, show="*")
+        self.clash_secret_entry.grid(row=1, column=1, sticky="ew", pady=5)
+        ctk.CTkLabel(clash_body, text="策略组", font=FONT_UI_SM, text_color=UI["muted"]).grid(
+            row=2, column=0, sticky="w", pady=5, padx=(0, 8)
+        )
+        self.clash_group_combo = self._combo(clash_body, self.clash_group_var, [""], width=280)
+        self.clash_group_combo.grid(row=2, column=1, sticky="w", pady=5)
+        self.clash_group_combo.configure(command=lambda _v: self._on_clash_group_change())
+        ctk.CTkLabel(clash_body, text="节点", font=FONT_UI_SM, text_color=UI["muted"]).grid(
+            row=3, column=0, sticky="w", pady=5, padx=(0, 8)
+        )
+        self.clash_node_combo = self._combo(clash_body, self.clash_node_var, [""], width=280)
+        self.clash_node_combo.grid(row=3, column=1, sticky="w", pady=5)
+
+        self.clash_random_var = tk.BooleanVar(value=bool(config.get("clash_random_enabled", False)))
+        self.clash_keyword_var = tk.StringVar(value=str(config.get("clash_random_keyword", "")))
+        rand_row = ctk.CTkFrame(clash_body, fg_color="transparent")
+        rand_row.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(4, 2))
+        rand_row.grid_columnconfigure(1, weight=1)
+        self.clash_random_check = self._check(rand_row, "随机切换", self.clash_random_var)
+        self.clash_random_check.grid(row=0, column=0, sticky="w", padx=(0, 10))
+        self.clash_keyword_entry = self._entry(
+            rand_row, self.clash_keyword_var, placeholder="必须填关键字，如 香港 / 日本 / JP"
+        )
+        self.clash_keyword_entry.grid(row=0, column=1, sticky="ew")
+        self.clash_random_check.configure(command=self._on_clash_random_toggle)
+
+        clash_ops = ctk.CTkFrame(clash_body, fg_color="transparent")
+        clash_ops.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(6, 2))
+        self.clash_refresh_btn = self._ghost_btn(clash_ops, "刷新节点", self._refresh_clash_nodes, width=88, height=32)
+        self.clash_refresh_btn.pack(side="left", padx=(0, 8))
+        self.clash_apply_btn = self._primary_btn(clash_ops, "切换节点", self._apply_clash_node, width=88, height=32)
+        self.clash_apply_btn.pack(side="left", padx=(0, 8))
+        self.clash_random_btn = self._primary_btn(clash_ops, "随机切换", self._random_clash_node, width=88, height=32)
+        self.clash_random_btn.pack(side="left", padx=(0, 8))
+        self.clash_delay_btn = self._ghost_btn(clash_ops, "测延迟", self._test_clash_delay, width=72, height=32)
+        self.clash_delay_btn.pack(side="left")
+        ctk.CTkLabel(
+            clash_body, textvariable=self.clash_status_var, font=FONT_MONO_SM, text_color=UI["muted"], anchor="w"
+        ).grid(row=6, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        self._on_clash_random_toggle()
+        self.root.after(800, self._refresh_clash_nodes)
+
         self.mail_box = ctk.CTkFrame(
             parent,
-            fg_color=UI["surface"],
+            fg_color=UI["surface_raised"],
             border_width=1,
             border_color=UI["border"],
-            corner_radius=10,
+            corner_radius=R,
         )
         self.mail_box.pack(fill="x", pady=(0, 10))
         self.mail_title = ctk.CTkLabel(
-            self.mail_box, text="邮箱后端", font=FONT_SECTION, text_color=UI["muted"], anchor="w"
+            self.mail_box, text="邮箱后端", font=FONT_SECTION, text_color=UI["ink"], anchor="w"
         )
         self.mail_title.pack(fill="x", padx=14, pady=(12, 6))
         self.mail_body = ctk.CTkFrame(self.mail_box, fg_color="transparent")
@@ -3357,7 +4087,7 @@ class GrokRegisterGUI:
             self.mail_body, self.default_domains_var, placeholder="a.com,b.com"
         )
 
-        g2_body = self._section(parent, "grok2api 入池")
+        g2_body = self._section(parent, "grok2api 入池", "可选。池子挂了不会阻断注册。")
         g2_body.grid_columnconfigure(1, weight=1)
         self.grok2api_local_auto_var = tk.BooleanVar(value=bool(config.get("grok2api_auto_add_local", True)))
         self.grok2api_local_file_var = tk.StringVar(value=str(config.get("grok2api_local_token_file", "")))
@@ -3394,7 +4124,7 @@ class GrokRegisterGUI:
         self.grok2api_remote_key_entry.grid(row=5, column=1, sticky="ew", pady=5)
 
         # CPA / OIDC export
-        cpa_body = self._section(parent, "CPA · OIDC 导出")
+        cpa_body = self._section(parent, "CPA · OIDC 导出", "免费 Grok 4.5 只认这份。SSO 不能直接打 4.5。")
         cpa_body.grid_columnconfigure(1, weight=1)
 
         self.cpa_export_enabled_var = tk.BooleanVar(value=bool(config.get("cpa_export_enabled", True)))
@@ -3470,37 +4200,52 @@ class GrokRegisterGUI:
         self.cpa_management_key_entry = self._entry(cpa_body, self.cpa_management_key_var, show="*")
         self.cpa_management_key_entry.grid(row=11, column=1, sticky="ew", pady=5)
 
-        actions = ctk.CTkFrame(parent, fg_color="transparent")
-        actions.pack(fill="x", pady=(4, 8))
+        cpa_ops = ctk.CTkFrame(cpa_body, fg_color="transparent")
+        cpa_ops.grid(row=12, column=0, columnspan=2, sticky="ew", pady=(6, 2))
+        self.cpa_test_btn = self._ghost_btn(cpa_ops, "测试连通", self._test_cpa_connectivity, width=96, height=32)
+        self.cpa_test_btn.pack(side="left")
+
+        self._on_provider_change()
+
+    def _build_run_bar(self, parent):
+        bar = ctk.CTkFrame(
+            parent,
+            fg_color=UI["surface_raised"],
+            border_width=1,
+            border_color=UI["border_strong"],
+            corner_radius=R,
+        )
+        bar.grid(row=1, column=0, sticky="ew", pady=(10, 0))
+        inner = ctk.CTkFrame(bar, fg_color="transparent")
+        inner.pack(fill="x", padx=12, pady=10)
         self.start_btn = ctk.CTkButton(
-            actions,
+            inner,
             text="开始注册",
             height=40,
-            corner_radius=10,
+            corner_radius=R,
             fg_color=UI["primary"],
             hover_color=UI["primary_hover"],
-            text_color="#FFFFFF",
+            text_color=UI["primary_ink"],
             font=FONT_UI_BOLD,
             command=self.start_registration,
         )
         self.start_btn.pack(side="left", fill="x", expand=True, padx=(0, 8))
         self.stop_btn = ctk.CTkButton(
-            actions,
+            inner,
             text="停止",
             height=40,
-            corner_radius=10,
-            fg_color=UI["surface2"],
-            hover_color="#3A1A1E",
+            width=120,
+            corner_radius=R,
+            fg_color="transparent",
+            hover_color=UI["chip_err"],
             text_color=UI["error"],
             border_width=1,
-            border_color=UI["border"],
+            border_color=UI["error"],
             font=FONT_UI_BOLD,
             state="disabled",
             command=self.stop_registration,
         )
-        self.stop_btn.pack(side="left", fill="x", expand=True)
-
-        self._on_provider_change()
+        self.stop_btn.pack(side="left")
 
     def _build_right(self, parent):
         stats = ctk.CTkFrame(parent, fg_color="transparent")
@@ -3525,10 +4270,10 @@ class GrokRegisterGUI:
 
         log_panel = ctk.CTkFrame(
             parent,
-            fg_color=UI["surface"],
+            fg_color=UI["surface_raised"],
             border_width=1,
             border_color=UI["border"],
-            corner_radius=10,
+            corner_radius=R,
         )
         log_panel.grid(row=1, column=0, sticky="nsew")
         log_panel.grid_rowconfigure(1, weight=1)
@@ -3537,39 +4282,41 @@ class GrokRegisterGUI:
         log_head = ctk.CTkFrame(log_panel, fg_color="transparent")
         log_head.grid(row=0, column=0, sticky="ew", padx=12, pady=(10, 4))
         ctk.CTkLabel(
-            log_head, text="实时日志", font=FONT_SECTION, text_color=UI["muted"]
+            log_head, text="实时日志", font=FONT_SECTION, text_color=UI["ink"]
         ).pack(side="left")
-        self.clear_btn = ctk.CTkButton(
-            log_head,
-            text="清空",
-            width=64,
-            height=28,
-            corner_radius=8,
-            fg_color=UI["surface2"],
-            hover_color=UI["border"],
-            text_color=UI["ink"],
-            border_width=1,
-            border_color=UI["border"],
-            font=FONT_UI_SM,
-            command=self.clear_log,
-        )
+        self.clear_btn = self._ghost_btn(log_head, "清空", self.clear_log, width=64, height=28)
         self.clear_btn.pack(side="right")
+        self.copy_log_btn = self._ghost_btn(log_head, "复制全部", self._copy_all_log, width=84, height=28)
+        self.copy_log_btn.pack(side="right", padx=(0, 8))
 
-        self.log_text = ctk.CTkTextbox(
-            log_panel,
+        log_wrap = tk.Frame(log_panel, bg=UI["log_bg"], highlightthickness=0)
+        log_wrap.grid(row=1, column=0, sticky="nsew", padx=10, pady=(0, 10))
+        log_wrap.grid_rowconfigure(0, weight=1)
+        log_wrap.grid_columnconfigure(0, weight=1)
+        self._log_tb = tk.Text(
+            log_wrap,
             font=FONT_MONO,
-            fg_color=UI["log_bg"],
-            text_color=UI["ink"],
-            border_width=0,
-            corner_radius=8,
+            bg=UI["log_bg"],
+            fg=UI["log_ink"],
+            insertbackground=UI["log_ink"],
+            selectbackground="#2A2C27",
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
             wrap="word",
-            activate_scrollbars=True,
-            scrollbar_button_color=UI["border"],
-            scrollbar_button_hover_color=UI["primary_dim"],
+            padx=12,
+            pady=10,
+            spacing1=2,
+            spacing3=4,
+            state="disabled",
+            cursor="arrow",
         )
-        self.log_text.grid(row=1, column=0, sticky="nsew", padx=10, pady=(0, 10))
+        log_sb = tk.Scrollbar(log_wrap, command=self._log_tb.yview)
+        self._log_tb.configure(yscrollcommand=log_sb.set)
+        self._log_tb.grid(row=0, column=0, sticky="nsew")
+        log_sb.grid(row=0, column=1, sticky="ns")
+        self.log_text = self._log_tb
         self._init_log_tags()
-        self.log_text.configure(state="disabled")
 
         self.output_var = tk.StringVar(value="输出: —")
         ctk.CTkLabel(
@@ -3579,6 +4326,1356 @@ class GrokRegisterGUI:
             text_color=UI["muted"],
             anchor="w",
         ).grid(row=2, column=0, sticky="ew", pady=(8, 0))
+
+    # ── 账号列表（已注册账号 → 重新 mint/推送 CPA） ──
+
+    def _build_middle(self, parent):
+        panel = ctk.CTkFrame(
+            parent,
+            fg_color=UI["surface_raised"],
+            border_width=1,
+            border_color=UI["border"],
+            corner_radius=R,
+        )
+        panel.pack(fill="both", expand=True)
+        panel.grid_rowconfigure(2, weight=1)
+        panel.grid_columnconfigure(0, weight=1)
+
+        head = ctk.CTkFrame(panel, fg_color="transparent")
+        head.grid(row=0, column=0, sticky="ew", padx=12, pady=(10, 4))
+        ctk.CTkLabel(
+            head, text="已注册账号", font=FONT_SECTION, text_color=UI["ink"]
+        ).pack(side="left")
+        self.acct_refresh_btn = self._ghost_btn(head, "刷新", self.refresh_accounts_list, width=64, height=28)
+        self.acct_refresh_btn.pack(side="right")
+        self.acct_renew_btn = self._primary_btn(head, "续期过期", self._renew_expired_cpa, width=84, height=28)
+        self.acct_renew_btn.pack(side="right", padx=(0, 8))
+        self.acct_probe_btn = self._ghost_btn(head, "全部模型", self._probe_all_cpa, width=84, height=28)
+        self.acct_probe_btn.pack(side="right", padx=(0, 8))
+
+        # search bar: input + 按钮，实时过滤
+        search_bar = ctk.CTkFrame(panel, fg_color="transparent")
+        search_bar.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 4))
+        search_bar.grid_columnconfigure(0, weight=1)
+        self.acct_search_var = tk.StringVar(value="")
+        self.acct_search_entry = self._entry(
+            search_bar, self.acct_search_var, placeholder="搜索邮箱 · 输入即过滤 · Esc 清空"
+        )
+        self.acct_search_entry.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        self.acct_search_var.trace_add("write", lambda *_: self._schedule_account_filter())
+        self.acct_search_entry.bind("<Return>", lambda _e: self._apply_account_filter())
+        self.acct_search_entry.bind("<Escape>", lambda _e: self.acct_search_var.set(""))
+        self.acct_search_btn = self._primary_btn(
+            search_bar, "搜索", self._apply_account_filter, width=72, height=32
+        )
+        self.acct_search_btn.grid(row=0, column=1, sticky="e")
+        self.acct_clear_search_btn = self._ghost_btn(
+            search_bar, "清空", lambda: self.acct_search_var.set(""), width=64, height=32
+        )
+        self.acct_clear_search_btn.grid(row=0, column=2, sticky="e", padx=(8, 0))
+
+        wrap = tk.Frame(panel, bg=UI["surface_raised"], highlightthickness=0)
+        wrap.grid(row=2, column=0, sticky="nsew", padx=8, pady=(0, 10))
+        wrap.grid_rowconfigure(0, weight=1)
+        wrap.grid_columnconfigure(0, weight=1)
+        self.acct_canvas = tk.Canvas(
+            wrap, bg=UI["surface_raised"], highlightthickness=0, bd=0
+        )
+        acct_sb = tk.Scrollbar(wrap, command=self.acct_canvas.yview)
+        self.acct_canvas.configure(yscrollcommand=acct_sb.set)
+        self.acct_canvas.grid(row=0, column=0, sticky="nsew")
+        acct_sb.grid(row=0, column=1, sticky="ns")
+        self.acct_inner = tk.Frame(self.acct_canvas, bg=UI["surface_raised"])
+        self._acct_win = self.acct_canvas.create_window((0, 0), window=self.acct_inner, anchor="nw")
+        self.acct_inner.bind(
+            "<Configure>",
+            lambda _e: self.acct_canvas.configure(scrollregion=self.acct_canvas.bbox("all")),
+        )
+        self.acct_canvas.bind(
+            "<Configure>",
+            lambda e: self.acct_canvas.itemconfigure(self._acct_win, width=e.width),
+        )
+
+        self._bind_acct_wheel(self.acct_canvas)
+        self._bind_acct_wheel(self.acct_inner)
+        self.acct_scroll = self.acct_inner
+
+        self.acct_count_var = tk.StringVar(value="账号: 0 / 已铸: 0")
+        ctk.CTkLabel(
+            panel,
+            textvariable=self.acct_count_var,
+            font=FONT_MONO_SM,
+            text_color=UI["muted"],
+            anchor="w",
+        ).grid(row=3, column=0, sticky="ew", padx=12, pady=(0, 10))
+
+        self._acct_rows: dict[str, dict] = {}
+        self._acct_all: list = []  # full cache for filtering
+        self.refresh_accounts_list()
+
+    def refresh_accounts_list(self):
+        self._acct_all = _load_registered_accounts()
+        self._acct_dirty = False
+        _cpa_status_cache["key"] = None
+        self._apply_account_filter()
+
+    def _schedule_account_filter(self):
+        job = getattr(self, "_search_job", None)
+        if job is not None:
+            try:
+                self.root.after_cancel(job)
+            except Exception:
+                pass
+        self._search_job = self.root.after(160, self._apply_account_filter)
+
+    def _apply_account_filter(self):
+        """Rebuild visible rows by current search box text (case-insensitive substring)."""
+        try:
+            for child in list(self.acct_scroll.winfo_children()):
+                child.destroy()
+        except Exception:
+            pass
+        self._acct_rows = {}
+        q = (self.acct_search_var.get() if hasattr(self, "acct_search_var") else "").strip().lower()
+        status_map = _cpa_status_map()
+        probe_map = getattr(self, "_acct_probe", {}) or {}
+        shown = 0
+        minted_shown = 0
+        expired_shown = 0
+        live_ok = 0
+        live_bad = 0
+        total_minted = 0
+        total_expired = 0
+        for acc in self._acct_all:
+            email = acc.get("email", "")
+            if not email:
+                continue
+            st = status_map.get(email.lower())
+            live = (probe_map.get(email.lower()) or {}).get("live")
+            if st:
+                total_minted += 1
+                if st == "expired" or live == "expired":
+                    total_expired += 1
+            if live == "ok":
+                live_ok += 1
+            elif live in ("expired", "error"):
+                live_bad += 1
+            if q and q not in email.lower():
+                continue
+            self._add_account_row(
+                email,
+                status=st,
+                password=acc.get("password", ""),
+                sso=acc.get("sso", ""),
+            )
+            shown += 1
+            if st:
+                minted_shown += 1
+                if st == "expired" or live == "expired":
+                    expired_shown += 1
+        if shown == 0:
+            self._show_acct_empty(q)
+        total = len(self._acct_all)
+        probed = sum(1 for v in probe_map.values() if v.get("live"))
+        extra = f" / 实测可用 {live_ok} 失效 {live_bad}" if probed else ""
+        if q:
+            self.acct_count_var.set(
+                f"显示: {shown} (已铸 {minted_shown} / 过期 {expired_shown}) / "
+                f"总: {total} (已铸 {total_minted} / 过期 {total_expired}){extra}"
+            )
+        else:
+            self.acct_count_var.set(
+                f"账号: {total} / 已铸: {total_minted} / 过期: {total_expired}{extra}"
+            )
+
+    def _show_acct_empty(self, query: str):
+        box = tk.Frame(self.acct_inner, bg=UI["surface2"], highlightbackground=UI["border"], highlightthickness=1)
+        box.pack(fill="x", pady=(8, 4), padx=0)
+        if query:
+            title = f"没有匹配「{query}」的邮箱"
+            sub = "换个关键字，或点清空看全部。"
+            action = "清空搜索"
+            cmd = lambda: self.acct_search_var.set("")
+        else:
+            title = "还没有账号"
+            sub = "去配置页填好邮箱后端，点底部「开始注册」。成功号会立刻出现在这里。"
+            action = "去配置"
+            cmd = lambda: self._select_tab("config")
+        tk.Label(
+            box, text=title, font=FONT_SECTION, bg=UI["surface2"], fg=UI["ink"], anchor="w"
+        ).pack(fill="x", padx=16, pady=(16, 4))
+        tk.Label(
+            box, text=sub, font=FONT_UI_SM, bg=UI["surface2"], fg=UI["muted"], anchor="w", justify="left"
+        ).pack(fill="x", padx=16, pady=(0, 10))
+        btn = self._tk_btn(box, action, cmd, primary=True, width=88)
+        btn.pack(anchor="w", padx=16, pady=(0, 16))
+        self._bind_acct_wheel(box)
+
+    def _row_status_parts(self, email: str, status) -> tuple[str, str]:
+        probe = (getattr(self, "_acct_probe", {}) or {}).get(email.lower()) or {}
+        live = probe.get("live")
+        if probe.get("tag") == "error" or live == "error":
+            return UI["error"], "● error"
+        if live == "ok":
+            return UI["success"], "● 可用"
+        if live == "expired":
+            return UI["error"], "● 失效"
+        if status == "valid":
+            return UI["success"], "● 未测"
+        if status == "expired":
+            return UI["error"], "● 过期"
+        return UI["muted"], "● 未铸"
+
+    def _paint_row_status(self, email: str):
+        info = self._acct_rows.get(email.lower())
+        if not info:
+            return
+        status = _cpa_status_map().get(email.lower())
+        color, text = self._row_status_parts(email, status)
+        try:
+            info["status_lbl"].configure(text=text, fg=color)
+        except Exception:
+            pass
+
+    def _add_account_row(self, email: str, *, status, password: str, sso: str):
+        row = tk.Frame(
+            self.acct_inner,
+            bg=UI["surface2"],
+            highlightbackground=UI["border"],
+            highlightthickness=1,
+        )
+        row.pack(fill="x", pady=(0, 3), padx=0)
+        row.grid_columnconfigure(0, weight=1)
+
+        disp = email if len(email) <= 34 else email[:31] + "..."
+        lbl = tk.Label(
+            row,
+            text=disp,
+            font=FONT_MONO_SM,
+            bg=UI["surface2"],
+            fg=UI["ink"],
+            anchor="w",
+            cursor="hand2",
+        )
+        lbl.grid(row=0, column=0, sticky="ew", padx=(10, 6), pady=8)
+        open_detail = lambda _e=None, em=email, pw=password, ss=sso: self._open_account_detail(em, pw, ss)
+        lbl.bind("<Button-1>", open_detail)
+        row.bind("<Button-1>", open_detail)
+        lbl.bind("<Button-3>", lambda _e, e=email: self._copy_to_clip(e))
+
+        color, text = self._row_status_parts(email, status)
+        status_lbl = tk.Label(
+            row, text=text, font=FONT_UI_SM, bg=UI["surface2"], fg=color, width=8, anchor="w"
+        )
+        status_lbl.grid(row=0, column=1, padx=(0, 6), pady=6)
+
+        model_btn = self._tk_btn(row, "模型", lambda e=email: self._list_models_one(e), width=52)
+        model_btn.grid(row=0, column=2, padx=(0, 4), pady=5)
+        test_btn = self._tk_btn(row, "测试", lambda e=email: self._test_hello_one(e), width=52)
+        test_btn.grid(row=0, column=3, padx=(0, 4), pady=5)
+        btn = self._tk_btn(
+            row, "续期", lambda e=email, p=password, s=sso: self._remint_one(e, p, s), primary=True, width=52
+        )
+        btn.grid(row=0, column=4, padx=(0, 4), pady=5)
+        push_btn = self._tk_btn(row, "补传", lambda e=email: self._push_one_cpa(e), width=52)
+        push_btn.grid(row=0, column=5, padx=(0, 4), pady=5)
+        del_btn = self._tk_btn(row, "删除", lambda e=email: self._delete_one_account(e), danger=True, width=52)
+        del_btn.grid(row=0, column=6, padx=(0, 8), pady=5)
+        if not status:
+            model_btn.configure(state="disabled")
+            test_btn.configure(state="disabled")
+            push_btn.configure(state="disabled")
+        hover_bits = (row, lbl, status_lbl)
+
+        def _enter(_e=None, bits=hover_bits):
+            for w in bits:
+                try:
+                    w.configure(bg=UI["row_hover"])
+                except Exception:
+                    pass
+
+        def _leave(_e=None, host=row, bits=hover_bits):
+            try:
+                x, y = host.winfo_pointerxy()
+                rx, ry = host.winfo_rootx(), host.winfo_rooty()
+                if rx <= x <= rx + host.winfo_width() and ry <= y <= ry + host.winfo_height():
+                    return
+            except Exception:
+                pass
+            for w in bits:
+                try:
+                    w.configure(bg=UI["surface2"])
+                except Exception:
+                    pass
+
+        for w in hover_bits:
+            w.bind("<Enter>", _enter)
+            w.bind("<Leave>", _leave)
+        self._bind_acct_wheel(row)
+        if email.lower() in getattr(self, "_busy_emails", set()):
+            for b in (btn, model_btn, test_btn, push_btn, del_btn):
+                try:
+                    b.configure(state="disabled")
+                except Exception:
+                    pass
+        self._acct_rows[email.lower()] = {
+            "row": row,
+            "btn": btn,
+            "model_btn": model_btn,
+            "test_btn": test_btn,
+            "push_btn": push_btn,
+            "del_btn": del_btn,
+            "lbl": lbl,
+            "status_lbl": status_lbl,
+            "password": password,
+            "sso": sso,
+        }
+
+    def _copy_to_clip(self, text: str, label: str = ""):
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+            shown = label or (text if len(text) <= 48 else text[:45] + "...")
+            self.log(f"[*] 已复制: {shown}")
+            self._toast(f"已复制 {shown}", "ok")
+        except Exception as e:
+            self.log(f"[!] 复制失败: {e}")
+            self._toast(f"复制失败: {e}", "err")
+
+    def _ask_confirm(self, title: str, message: str, *, ok_text: str = "确定", danger: bool = False) -> bool:
+        result = {"ok": False}
+        win = ctk.CTkToplevel(self.root)
+        win.title(title)
+        win.configure(fg_color=UI["bg"])
+        win.resizable(False, False)
+        self._center_window(win, 440, 200)
+        grabbed = False
+        try:
+            win.transient(self.root)
+            win.update_idletasks()
+            try:
+                win.deiconify()
+            except Exception:
+                pass
+            win.lift()
+            try:
+                win.wait_visibility()
+            except Exception:
+                pass
+            win.grab_set()
+            grabbed = True
+        except Exception:
+            pass
+        box = ctk.CTkFrame(
+            win, fg_color=UI["surface_raised"], border_width=1, border_color=UI["border"], corner_radius=R
+        )
+        box.pack(fill="both", expand=True, padx=16, pady=16)
+        box.grid_rowconfigure(0, weight=1)
+        box.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            box,
+            text=message,
+            font=FONT_UI,
+            text_color=UI["ink"],
+            justify="left",
+            wraplength=380,
+            anchor="w",
+        ).grid(row=0, column=0, sticky="nsew", padx=14, pady=(12, 8))
+        ops = ctk.CTkFrame(box, fg_color="transparent")
+        ops.grid(row=1, column=0, sticky="e", padx=14, pady=(0, 12))
+
+        def finish(ok: bool):
+            result["ok"] = ok
+            if grabbed:
+                try:
+                    win.grab_release()
+                except Exception:
+                    pass
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+        self._ghost_btn(ops, "取消", lambda: finish(False), width=72, height=30).pack(side="left", padx=(0, 8))
+        if danger:
+            ctk.CTkButton(
+                ops,
+                text=ok_text,
+                width=72,
+                height=30,
+                corner_radius=R,
+                fg_color=UI["error"],
+                hover_color=UI["error"],
+                text_color="#FFFFFF",
+                font=FONT_UI_SM,
+                command=lambda: finish(True),
+            ).pack(side="left")
+        else:
+            self._primary_btn(ops, ok_text, lambda: finish(True), width=72, height=30).pack(side="left")
+        win.protocol("WM_DELETE_WINDOW", lambda: finish(False))
+        win.bind("<Escape>", lambda _e: finish(False))
+        win.bind("<Return>", lambda _e: finish(True))
+        try:
+            win.focus_force()
+        except Exception:
+            pass
+        self.root.wait_window(win)
+        return bool(result["ok"])
+
+    def _cpa_dirs_for_delete(self) -> list[str]:
+        dirs: list[str] = []
+        try:
+            self._sync_cpa_config_from_ui()
+        except Exception:
+            pass
+        for raw in (_resolve_cpa_auth_dir(), str(config.get("cpa_hotload_dir") or "").strip()):
+            if not raw:
+                continue
+            p = os.path.expanduser(raw)
+            if not os.path.isabs(p):
+                p = os.path.join(_project_root(), p)
+            if p not in dirs:
+                dirs.append(p)
+        return dirs
+
+    def _unlink_cpa_for_email(self, email: str) -> list[str]:
+        from cpa_xai.schema import credential_file_name
+
+        target = (email or "").strip().lower()
+        name = credential_file_name(email)
+        removed: list[str] = []
+        for d in self._cpa_dirs_for_delete():
+            if not os.path.isdir(d):
+                continue
+            candidates: set[str] = set()
+            direct = os.path.join(d, name)
+            if os.path.isfile(direct):
+                candidates.add(direct)
+            try:
+                for fn in os.listdir(d):
+                    if not (fn.startswith("xai-") and fn.endswith(".json")):
+                        continue
+                    fp = os.path.join(d, fn)
+                    try:
+                        with open(fp, encoding="utf-8") as f:
+                            rec = json.loads(f.read())
+                    except Exception:
+                        continue
+                    if isinstance(rec, dict) and str(rec.get("email") or "").strip().lower() == target:
+                        candidates.add(fp)
+            except OSError:
+                continue
+            for fp in candidates:
+                try:
+                    os.remove(fp)
+                    removed.append(fp)
+                except OSError as e:
+                    self.log(f"[!] 删除失败 {fp}: {e}")
+        return removed
+
+    def _delete_one_account(self, email: str):
+        email = (email or "").strip()
+        if not email:
+            return
+        if email.lower() in getattr(self, "_busy_emails", set()):
+            self.log(f"[!] {email} 正在操作，先等续期/测试结束再删")
+            self._toast(f"{email} 正在操作，稍后再删", "warn")
+            return
+        if not self._ask_confirm(
+            "删除账号",
+            f"删除 {email}？\n将从本地账本和 CPA 文件移除，不可恢复。",
+            ok_text="删除",
+            danger=True,
+        ):
+            return
+        try:
+            from cpa_xai.accounts import remove_registered_account
+
+            ledger = remove_registered_account(_project_root(), email)
+        except Exception as e:
+            self.log(f"[!] 删除账本失败 {email}: {e}")
+            return
+        cpa_files = self._unlink_cpa_for_email(email)
+        probe = getattr(self, "_acct_probe", None)
+        if isinstance(probe, dict):
+            probe.pop(email.lower(), None)
+        _cpa_status_cache["key"] = None
+        files = [os.path.basename(p) for p in ledger.get("files") or []]
+        extra = f"，CPA {len(cpa_files)} 个" if cpa_files else "，无 CPA 文件"
+        where = "、".join(files) if files else "账本无此行"
+        self.log(f"[*] 已删除 {email}：{where}{extra}")
+        detail = (getattr(self, "_detail_windows", {}) or {}).pop(email.lower(), None)
+        if detail is not None:
+            try:
+                detail.destroy()
+            except Exception:
+                pass
+        self._toast(f"已删除 {email}", "warn")
+        self.refresh_accounts_list()
+
+    def _clash_cfg(self) -> tuple[str, str, str]:
+        base = self.clash_api_base_var.get().strip() if hasattr(self, "clash_api_base_var") else str(config.get("clash_api_base") or "")
+        secret = self.clash_api_secret_var.get().strip() if hasattr(self, "clash_api_secret_var") else str(config.get("clash_api_secret") or "")
+        group = self.clash_group_var.get().strip() if hasattr(self, "clash_group_var") else str(config.get("clash_group") or "")
+        return base, secret, group
+
+    def _set_clash_status(self, text: str):
+        var = getattr(self, "clash_status_var", None)
+        if var is None:
+            return
+        try:
+            var.set(text)
+        except Exception:
+            pass
+
+    def _refresh_clash_nodes(self):
+        if not hasattr(self, "clash_status_var"):
+            return
+        base, secret, preferred = self._clash_cfg()
+        self._set_clash_status("正在读取 Clash …")
+
+        def worker():
+            try:
+                from clash_api import list_proxy_groups, pick_default_group
+
+                groups = list_proxy_groups(base, secret)
+                chosen = pick_default_group(groups, preferred)
+                self._clash_groups = groups
+
+                def apply():
+                    try:
+                        names = [g["name"] for g in groups] or [""]
+                        self.clash_group_combo.configure(values=names)
+                        if chosen:
+                            self.clash_group_var.set(chosen["name"])
+                            nodes = chosen.get("all") or [""]
+                            self.clash_node_combo.configure(values=nodes)
+                            now = chosen.get("now") or (nodes[0] if nodes else "")
+                            self.clash_node_var.set(now)
+                            self._set_clash_status(
+                                f"已连接 · {chosen['name']} · 当前 {now} · {len(nodes)} 个节点"
+                            )
+                        else:
+                            self._set_clash_status("Clash 里没有策略组")
+                    except Exception:
+                        pass
+
+                self.root.after(0, apply)
+            except Exception as e:
+                self.root.after(0, lambda err=str(e): self._set_clash_status(f"连接失败: {err}"))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_clash_group_change(self):
+        name = self.clash_group_var.get().strip()
+        groups = getattr(self, "_clash_groups", None) or []
+        for g in groups:
+            if g.get("name") == name:
+                nodes = g.get("all") or [""]
+                self.clash_node_combo.configure(values=nodes)
+                now = g.get("now") or (nodes[0] if nodes else "")
+                self.clash_node_var.set(now)
+                return
+
+    def _apply_clash_node(self):
+        base, secret, group = self._clash_cfg()
+        node = self.clash_node_var.get().strip()
+        if not node:
+            self.log("[!] 没有可切换的节点")
+            return
+        self._set_clash_status(f"切换到 {node} …")
+
+        def worker():
+            try:
+                from clash_api import switch_proxy
+
+                switch_proxy(base, group, node, secret)
+
+                def done():
+                    config["clash_api_base"] = base
+                    config["clash_api_secret"] = secret
+                    config["clash_group"] = group
+                    save_config()
+                    self._set_clash_status(f"当前 {group} · {node}")
+
+                self.log(f"[*] Clash 已切换: {group} → {node}")
+                self.root.after(0, done)
+            except Exception as e:
+                self.log(f"[!] Clash 切换失败: {e}")
+                self.root.after(0, lambda err=str(e): self._set_clash_status(f"切换失败: {err}"))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_clash_random_toggle(self):
+        on = bool(self.clash_random_var.get()) if hasattr(self, "clash_random_var") else False
+        state = "normal" if on else "disabled"
+        if hasattr(self, "clash_keyword_entry"):
+            self.clash_keyword_entry.configure(state=state)
+        if hasattr(self, "clash_random_btn"):
+            self.clash_random_btn.configure(state=("normal" if on else "disabled"))
+
+    def _current_clash_nodes(self) -> list:
+        group = self.clash_group_var.get().strip() if hasattr(self, "clash_group_var") else ""
+        for g in getattr(self, "_clash_groups", None) or []:
+            if g.get("name") == group:
+                return list(g.get("all") or [])
+        return []
+
+    def _switch_clash_random_sync(self, logf=None) -> str:
+        """Pick a keyword-matching node and switch. Returns node name."""
+        from clash_api import pick_random_node, switch_proxy
+
+        base, secret, group = self._clash_cfg()
+        keyword = ""
+        if hasattr(self, "clash_keyword_var"):
+            keyword = self.clash_keyword_var.get().strip()
+        else:
+            keyword = str(config.get("clash_random_keyword") or "").strip()
+        if not keyword:
+            raise RuntimeError("随机切换已开，但没有填关键字")
+        nodes = self._current_clash_nodes()
+        if not nodes:
+            from clash_api import list_proxy_groups, pick_default_group
+
+            groups = list_proxy_groups(base, secret)
+            self._clash_groups = groups
+            chosen = pick_default_group(groups, group)
+            nodes = list((chosen or {}).get("all") or [])
+            if chosen:
+                group = chosen["name"]
+        current = self.clash_node_var.get().strip() if hasattr(self, "clash_node_var") else ""
+        node = pick_random_node(nodes, keyword, current)
+        switch_proxy(base, group, node, secret)
+        if hasattr(self, "clash_node_var"):
+            def apply():
+                self.clash_node_var.set(node)
+                self._set_clash_status(f"随机 · {group} · {node}")
+
+            self.root.after(0, apply)
+        msg = f"Clash 随机切换: {group} → {node}（关键字 {keyword}）"
+        if logf:
+            logf(f"[*] {msg}")
+        else:
+            self.log(f"[*] {msg}")
+        return node
+
+    def _random_clash_node(self):
+        if hasattr(self, "clash_random_var") and not self.clash_random_var.get():
+            self.log("[!] 先打开「随机切换」并填写关键字")
+            return
+        keyword = self.clash_keyword_var.get().strip() if hasattr(self, "clash_keyword_var") else ""
+        if not keyword:
+            self.log("[!] 随机切换必须填写关键字，例如 香港 / 日本 / JP")
+            return
+        self._set_clash_status("随机切换中 …")
+
+        def worker():
+            try:
+                node = self._switch_clash_random_sync()
+
+                def done():
+                    config["clash_random_enabled"] = True
+                    config["clash_random_keyword"] = keyword
+                    save_config()
+                    self._set_clash_status(f"随机已切到 {node}")
+
+                self.root.after(0, done)
+            except Exception as e:
+                self.log(f"[!] 随机切换失败: {e}")
+                self.root.after(0, lambda err=str(e): self._set_clash_status(f"随机失败: {err}"))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _test_clash_delay(self):
+        base, secret, _group = self._clash_cfg()
+        node = self.clash_node_var.get().strip()
+        if not node:
+            return
+        self._set_clash_status(f"测延迟 {node} …")
+
+        def worker():
+            try:
+                from clash_api import test_node_delay
+
+                delay = test_node_delay(base, node, secret)
+                if delay is None:
+                    msg = f"{node} 超时或不可用"
+                else:
+                    msg = f"{node}  {delay} ms"
+                self.log(f"[*] Clash 延迟: {msg}")
+                self.root.after(0, lambda: self._set_clash_status(msg))
+            except Exception as e:
+                self.root.after(0, lambda err=str(e): self._set_clash_status(f"测延迟失败: {err}"))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _open_account_detail(self, email: str, password: str, sso: str):
+        existing = (getattr(self, "_detail_windows", {}) or {}).get(email.lower())
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    existing.lift()
+                    existing.focus_force()
+                    return
+            except Exception:
+                pass
+        win = ctk.CTkToplevel(self.root)
+        win.title(email)
+        win.configure(fg_color=UI["bg"])
+        self._center_window(win, 560, 360)
+        try:
+            win.transient(self.root)
+        except Exception:
+            pass
+        self._detail_windows[email.lower()] = win
+        def _on_detail_close():
+            self._detail_windows.pop(email.lower(), None)
+            try:
+                win.destroy()
+            except Exception:
+                pass
+        win.protocol("WM_DELETE_WINDOW", _on_detail_close)
+        win.bind("<Escape>", lambda _e: _on_detail_close())
+        box = ctk.CTkFrame(win, fg_color=UI["surface_raised"], border_width=1, border_color=UI["border"], corner_radius=R)
+        box.pack(fill="both", expand=True, padx=16, pady=16)
+        box.grid_columnconfigure(1, weight=1)
+
+        def row_of(r, label, value, *, secret=False, copy_label=""):
+            ctk.CTkLabel(box, text=label, font=FONT_UI_SM, text_color=UI["muted"], width=56, anchor="w").grid(
+                row=r, column=0, sticky="nw", padx=(14, 8), pady=8
+            )
+            shown = tk.StringVar(value=("••••••••" if secret else value) or "（空）")
+            ent = self._entry(box, shown)
+            if secret:
+                ent.configure(show="*")
+            ent.grid(row=r, column=1, sticky="ew", pady=8)
+            ops = ctk.CTkFrame(box, fg_color="transparent")
+            ops.grid(row=r, column=2, sticky="e", padx=(8, 14), pady=8)
+            if secret:
+                visible = {"on": False}
+
+                def toggle():
+                    visible["on"] = not visible["on"]
+                    if visible["on"]:
+                        shown.set(value or "")
+                        ent.configure(show="")
+                        eye.configure(text="隐藏")
+                    else:
+                        shown.set("••••••••" if value else "（空）")
+                        ent.configure(show="*")
+                        eye.configure(text="显示")
+
+                eye = self._ghost_btn(ops, "显示", toggle, width=56, height=28)
+                eye.pack(side="left", padx=(0, 6))
+            self._ghost_btn(
+                ops, "复制", lambda v=value, n=copy_label or label: self._copy_to_clip(v, n), width=56, height=28
+            ).pack(side="left")
+
+        row_of(0, "邮箱", email, copy_label="邮箱")
+        row_of(1, "密码", password, secret=True, copy_label="密码")
+        row_of(2, "SSO", sso, secret=True, copy_label="SSO")
+        ctk.CTkLabel(
+            box,
+            text="点「显示」查看明文。密码和 SSO 不会写进日志。",
+            font=FONT_UI_SM,
+            text_color=UI["muted"],
+            anchor="w",
+        ).grid(row=3, column=0, columnspan=3, sticky="ew", padx=14, pady=(4, 8))
+        foot = ctk.CTkFrame(box, fg_color="transparent")
+        foot.grid(row=4, column=0, columnspan=3, sticky="e", padx=14, pady=(0, 12))
+        self._ghost_btn(foot, "关闭", _on_detail_close, width=72, height=28).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            foot,
+            text="删除此号",
+            width=88,
+            height=28,
+            corner_radius=R,
+            fg_color=UI["error"],
+            hover_color=UI["error"],
+            text_color="#FFFFFF",
+            font=FONT_UI_SM,
+            command=lambda: self._delete_one_account(email),
+        ).pack(side="left")
+
+    def _push_one_cpa(self, email: str):
+        if not self._begin_cpa_job(email):
+            return
+        self._sync_cpa_config_from_ui()
+        save_config()
+        info = self._acct_rows.get(email.lower())
+        if info and info.get("push_btn") is not None:
+            info["push_btn"].configure(state="disabled", text="传…")
+        self.log(f"[cpa] 补传 {email} …")
+
+        def worker():
+            try:
+                import cpa_export
+                from cpa_xai.schema import credential_file_name
+
+                path = cpa_export.resolve_cpa_auth_dir(config) / credential_file_name(email)
+                if not path.is_file():
+                    self.log(f"[cpa] {email} 没有本地 xai 文件，无法补传")
+                    return
+                cfg = config.copy()
+                cfg["cpa_management_upload_enabled"] = True
+                up = cpa_export.upload_cpa_auth_file(path, cfg, log_callback=lambda m: self.log(m))
+                self.log(f"[cpa] 已补传 {email}: status={up.get('status')} name={up.get('name')}")
+            except Exception as e:
+                self.log(f"[cpa] 补传失败 {email}: {e}")
+            finally:
+                def restore():
+                    row = self._acct_rows.get(email.lower())
+                    if row and row.get("push_btn") is not None:
+                        try:
+                            row["push_btn"].configure(state="normal", text="补传")
+                        except Exception:
+                            pass
+                    self._end_cpa_job(email)
+
+                self.root.after(0, restore)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _set_theme(self, name: str):
+        if self.is_running:
+            self.log("[!] 任务运行中不能切换主题")
+            self._toast("任务运行中不能切换主题", "warn")
+            return
+        key = apply_ui_theme(name)
+        config["ui_theme"] = key
+        save_config()
+        self._theme = key
+        current = getattr(self, "_tab_current", "config")
+        job = getattr(self, "_search_job", None)
+        if job is not None:
+            try:
+                self.root.after_cancel(job)
+            except Exception:
+                pass
+        self._search_job = None
+        try:
+            if self._tutorial_window is not None and self._tutorial_window.winfo_exists():
+                self._tutorial_window.destroy()
+        except Exception:
+            pass
+        self._tutorial_window = None
+        self._hide_toast()
+        self._detail_windows = {}
+        for child in list(self.root.winfo_children()):
+            try:
+                child.destroy()
+            except Exception:
+                pass
+        self.setup_ui()
+        if current:
+            self._select_tab(current)
+        self.log(f"[*] 已切换到{'深色' if key == 'dark' else '浅色'}主题")
+        self._toast(f"已切换到{'深色' if key == 'dark' else '浅色'}主题", "ok")
+
+    def _show_text_dialog(self, title: str, body_text: str, copy_label: str = "结果"):
+        win = ctk.CTkToplevel(self.root)
+        win.title(title)
+        win.configure(fg_color=UI["bg"])
+        self._center_window(win, 640, 500)
+        try:
+            win.transient(self.root)
+        except Exception:
+            pass
+        win.bind("<Escape>", lambda _e: win.destroy())
+        box = ctk.CTkFrame(
+            win, fg_color=UI["surface_raised"], border_width=1, border_color=UI["border"], corner_radius=R
+        )
+        box.pack(fill="both", expand=True, padx=16, pady=16)
+        box.grid_rowconfigure(1, weight=1)
+        box.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(box, text=title, font=FONT_SECTION, text_color=UI["ink"], anchor="w", wraplength=560).grid(
+            row=0, column=0, sticky="ew", padx=14, pady=(12, 8)
+        )
+        body = ctk.CTkTextbox(
+            box, font=FONT_MONO, fg_color=UI["log_bg"], text_color=UI["log_ink"], corner_radius=R, wrap="word"
+        )
+        body.grid(row=1, column=0, sticky="nsew", padx=14, pady=(0, 10))
+        body.insert("1.0", (body_text or "") + "\n")
+        body.configure(state="disabled")
+        ops = ctk.CTkFrame(box, fg_color="transparent")
+        ops.grid(row=2, column=0, sticky="e", padx=14, pady=(0, 12))
+        if (body_text or "").strip():
+            self._ghost_btn(
+                ops, "复制", lambda: self._copy_to_clip(body_text, copy_label), width=72, height=30
+            ).pack(side="left", padx=(0, 8))
+        self._primary_btn(ops, "关闭", win.destroy, width=72, height=30).pack(side="left")
+
+    def _load_acct_record(self, email: str):
+        import cpa_export
+        from cpa_xai.schema import credential_file_name
+
+        auth_dir = cpa_export.resolve_cpa_auth_dir(config)
+        path = auth_dir / credential_file_name(email)
+        if not path.is_file():
+            target = (email or "").strip().lower()
+            path = None
+            try:
+                for fn in os.listdir(auth_dir):
+                    if not (fn.startswith("xai-") and fn.endswith(".json")):
+                        continue
+                    fp = os.path.join(str(auth_dir), fn)
+                    try:
+                        with open(fp, encoding="utf-8") as f:
+                            rec = json.loads(f.read())
+                    except Exception:
+                        continue
+                    if isinstance(rec, dict) and str(rec.get("email") or "").strip().lower() == target:
+                        return rec
+            except OSError:
+                pass
+            raise FileNotFoundError("没有本地 xai 文件")
+        rec = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(rec, dict):
+            rec = {}
+        return rec
+
+    def _list_models_one(self, email: str):
+        if not self._begin_cpa_job(email):
+            return
+        self._sync_cpa_config_from_ui()
+        info = self._acct_rows.get(email.lower())
+        if info and info.get("model_btn") is not None:
+            info["model_btn"].configure(state="disabled", text="…")
+        self.log(f"[cpa] 拉取模型列表 {email} …")
+
+        def worker():
+            text = ""
+            err = ""
+            try:
+                import cpa_export
+
+                rec = self._load_acct_record(email)
+                acc = cpa_export.list_account_models(rec, config)
+                gate = cpa_export.list_gateway_models(config)
+                acc_ids = acc.get("model_ids") or []
+                gate_ids = gate.get("model_ids") or []
+                parts = [
+                    f"本账号（cli-chat-proxy）{acc.get('detail') or ''}",
+                    "\n".join(acc_ids) if acc_ids else "（只有上游返回的这些，当前就是这些 id）",
+                    "",
+                    f"CPA 网关目录 {gate.get('base') or ''} {gate.get('detail') or ''}",
+                    "\n".join(gate_ids) if gate_ids else "（网关目录为空或未配置）",
+                ]
+                text = "\n".join(parts)
+                self.log(
+                    f"[cpa] {email} 本账号模型 {len(acc_ids)} 个: {', '.join(acc_ids) or '无'}；"
+                    f"网关 {len(gate_ids)} 个"
+                )
+            except Exception as e:
+                err = str(e)
+                text = err
+                self.log(f"[cpa] 拉取模型异常 {email}: {e}")
+            finally:
+                def done():
+                    info2 = self._acct_rows.get(email.lower())
+                    if info2 and info2.get("model_btn") is not None:
+                        try:
+                            info2["model_btn"].configure(state="normal", text="模型")
+                        except Exception:
+                            pass
+                    self._end_cpa_job(email)
+                    self._show_text_dialog(f"可用模型 · {email}", text or err, "模型列表")
+
+                self.root.after(0, done)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _test_hello_one(self, email: str):
+        if not self._begin_cpa_job(email):
+            return
+        self._sync_cpa_config_from_ui()
+        info = self._acct_rows.get(email.lower())
+        if info and info.get("test_btn") is not None:
+            info["test_btn"].configure(state="disabled", text="…")
+        self.log(f"[cpa] hello 测试 {email} …")
+
+        def worker():
+            row = None
+            err = ""
+            try:
+                import cpa_export
+
+                rec = self._load_acct_record(email)
+                row = cpa_export.probe_cpa_hello(rec, config)
+                self._acct_probe[email.lower()] = row
+                if row.get("ok"):
+                    self.log(f"[cpa] {email} hello 成功 · {row.get('model_used')}")
+                else:
+                    self.log(f"[cpa] {email} error: {row.get('detail')}")
+            except Exception as e:
+                err = str(e)
+                self._acct_probe[email.lower()] = {"live": "error", "tag": "error", "detail": err}
+                self.log(f"[cpa] hello 异常 {email}: {e}")
+            finally:
+                def done():
+                    info2 = self._acct_rows.get(email.lower())
+                    if info2 and info2.get("test_btn") is not None:
+                        info2["test_btn"].configure(state="normal", text="测试")
+                    self._paint_row_status(email)
+                    title = f"hello · {email}"
+                    if row and row.get("ok"):
+                        title = f"hello 成功 · {email}"
+                    elif row or err:
+                        title = f"error · {email}"
+                    chunks = []
+                    if err:
+                        chunks.append(err)
+                    if row:
+                        if row.get("model_used"):
+                            chunks.append(f"使用模型：{row.get('model_used')}")
+                        chunks.append(f"状态：{row.get('detail')}")
+                        if row.get("upstream"):
+                            chunks.append("上游返回：\n" + str(row.get("upstream")))
+                    self._show_text_dialog(title, "\n\n".join(chunks), "上游结果")
+                    self._end_cpa_job(email)
+
+                self.root.after(0, done)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _probe_all_cpa(self):
+        if self.is_running or int(getattr(self, "_cpa_jobs", 0) or 0) > 0:
+            self.log("[!] 当前已有任务在运行，请先停止")
+            self._toast("请先等当前任务结束", "warn")
+            return
+        if not self._begin_cpa_job():
+            return
+        self._sync_cpa_config_from_ui()
+        save_config()
+        self.log("[cpa] 拉取 CPA 网关 + 本账号模型目录 …")
+        btn = getattr(self, "acct_probe_btn", None)
+        if btn is not None:
+            btn.configure(state="disabled")
+
+        def worker():
+            text = ""
+            try:
+                import cpa_export
+
+                gate = cpa_export.list_gateway_models(config)
+                gate_ids = gate.get("model_ids") or []
+                parts = [
+                    f"CPA 网关目录 {gate.get('base') or ''}  {gate.get('detail') or ''}",
+                    "\n".join(gate_ids) if gate_ids else "（网关目录为空或未配置）",
+                    "",
+                    "本账号（cli-chat-proxy）：",
+                ]
+                recs = _load_registered_accounts()
+                for acc in recs:
+                    email = acc.get("email") or ""
+                    try:
+                        rec = self._load_acct_record(email)
+                    except Exception:
+                        parts.append(f"{email}\n  （无本地 xai 文件）")
+                        continue
+                    listed = cpa_export.list_account_models(rec, config)
+                    ids = listed.get("model_ids") or []
+                    parts.append(f"{email}\n  " + (", ".join(ids) if ids else listed.get("detail") or "无"))
+                    self.log(f"[cpa] {email}: {', '.join(ids) or listed.get('detail')}")
+                text = "\n".join(parts)
+                self.log(f"[cpa] 网关模型 {len(gate_ids)} 个")
+            except Exception as e:
+                text = str(e)
+                self.log(f"[cpa] 拉取全部模型异常: {e}")
+            finally:
+                def restore():
+                    b = getattr(self, "acct_probe_btn", None)
+                    if b is not None:
+                        try:
+                            b.configure(state="normal")
+                        except Exception:
+                            pass
+                    self._end_cpa_job()
+                    self._show_text_dialog("可用模型目录", text, "模型列表")
+
+                self.root.after(0, restore)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _sync_cpa_config_from_ui(self) -> None:
+        config["proxy"] = self.proxy_var.get().strip()
+        if hasattr(self, "clash_api_base_var"):
+            config["clash_api_base"] = self.clash_api_base_var.get().strip()
+            config["clash_api_secret"] = self.clash_api_secret_var.get().strip()
+            config["clash_group"] = self.clash_group_var.get().strip()
+        if hasattr(self, "clash_random_var"):
+            config["clash_random_enabled"] = bool(self.clash_random_var.get())
+            config["clash_random_keyword"] = self.clash_keyword_var.get().strip()
+        config["cpa_export_enabled"] = bool(self.cpa_export_enabled_var.get())
+        config["cpa_auth_dir"] = self.cpa_auth_dir_var.get().strip() or "./cpa_auths"
+        config["cpa_proxy"] = self.cpa_proxy_var.get().strip()
+        config["cpa_base_url"] = self.cpa_base_url_var.get().strip() or "https://cli-chat-proxy.grok.com/v1"
+        config["cpa_headless"] = bool(self.cpa_headless_var.get())
+        config["cpa_probe_after_write"] = bool(self.cpa_probe_var.get())
+        config["cpa_copy_to_hotload"] = bool(self.cpa_copy_to_hotload_var.get())
+        config["cpa_hotload_dir"] = self.cpa_hotload_dir_var.get().strip()
+        config["cpa_management_upload_enabled"] = bool(self.cpa_management_upload_var.get())
+        config["cpa_management_base"] = self.cpa_management_base_var.get().strip()
+        config["cpa_management_key"] = self.cpa_management_key_var.get().strip()
+        try:
+            config["cpa_mint_timeout_sec"] = max(30, int(self.cpa_mint_timeout_var.get()))
+        except Exception:
+            config["cpa_mint_timeout_sec"] = 300
+
+    def _test_cpa_connectivity(self):
+        self._sync_cpa_config_from_ui()
+        save_config()
+        self.log("[cpa] 开始测试 auth.x.ai / CPA management …")
+        self.cpa_test_btn.configure(state="disabled")
+
+        def worker():
+            try:
+                import cpa_export
+
+                rows = cpa_export.test_cpa_connectivity(config)
+                for row in rows:
+                    mark = "OK" if row.get("ok") else "FAIL"
+                    self.log(f"[cpa] [{mark}] {row.get('name')}: {row.get('detail')}")
+            except Exception as e:
+                self.log(f"[cpa] 连通测试异常: {e}")
+            finally:
+                def restore_test():
+                    btn = getattr(self, "cpa_test_btn", None)
+                    if btn is not None:
+                        try:
+                            btn.configure(state="normal")
+                        except Exception:
+                            pass
+
+                self.root.after(0, restore_test)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _push_local_cpa(self):
+        if self.is_running:
+            self.log("[!] 当前已有任务在运行，请先停止")
+            return
+        self._sync_cpa_config_from_ui()
+        save_config()
+        if not config.get("cpa_management_base") or not config.get("cpa_management_key"):
+            self.log("[!] 请先填写 CPA Management 地址和 API Key")
+            return
+        config["cpa_management_upload_enabled"] = True
+        self.cpa_management_upload_var.set(True)
+        save_config()
+        self.log("[cpa] 开始补传本地 xai-*.json 到 CPA management …")
+        for btn_name in ("cpa_push_btn", "acct_push_btn"):
+            btn = getattr(self, btn_name, None)
+            if btn is not None:
+                btn.configure(state="disabled")
+
+        def worker():
+            try:
+                import cpa_export
+
+                result = cpa_export.push_local_cpa_auths(
+                    config,
+                    log_callback=lambda m: self.log(m),
+                )
+                self.log(
+                    f"[cpa] 补传结束: 成功 {result.get('uploaded')}，"
+                    f"跳过 {result.get('skipped')}，失败 {result.get('failed')}"
+                )
+            except Exception as e:
+                self.log(f"[cpa] 补传异常: {e}")
+            finally:
+                def restore():
+                    for name in ("cpa_push_btn", "acct_push_btn"):
+                        b = getattr(self, name, None)
+                        if b is not None:
+                            b.configure(state="normal")
+
+                self.root.after(0, restore)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _begin_cpa_job(self, email: str = "") -> bool:
+        key = (email or "").strip().lower()
+        if key and key in getattr(self, "_busy_emails", set()):
+            self.log(f"[!] {email} 已有操作在进行")
+            self._toast(f"{email} 已有操作在进行", "warn")
+            return False
+        if key:
+            self._busy_emails.add(key)
+        self._cpa_jobs = int(getattr(self, "_cpa_jobs", 0) or 0) + 1
+        return True
+
+    def _end_cpa_job(self, email: str = ""):
+        key = (email or "").strip().lower()
+        if key:
+            self._busy_emails.discard(key)
+        self._cpa_jobs = max(0, int(getattr(self, "_cpa_jobs", 0) or 0) - 1)
+
+    def _remint_one(self, email: str, password: str, sso: str):
+        if self.is_running:
+            self.log("[!] 当前已有任务在运行，请先停止")
+            self._toast("请先停止注册", "warn")
+            return
+        if not password:
+            self.log(f"[!] {email} 缺少 password，无法 mint")
+            self._toast(f"{email} 缺少密码，无法续期", "err")
+            return
+        if not self._begin_cpa_job(email):
+            return
+        self._sync_cpa_config_from_ui()
+        save_config()
+        cfg = config.copy()
+        cfg["cpa_mint_required"] = False
+        cfg["cpa_force_standalone"] = True
+        cfg["cpa_mint_browser_reuse"] = False
+        cfg["cpa_management_upload_enabled"] = True
+        row_info = self._acct_rows.get(email.lower())
+        if row_info is not None:
+            row_info["btn"].configure(state="disabled", text="续期中…")
+        self.log(f"[cpa] 续期开始: {email}")
+        threading.Thread(
+            target=self._remint_worker,
+            args=(email, password, sso, cfg, row_info),
+            daemon=True,
+        ).start()
+
+    def _renew_expired_cpa(self):
+        if self.is_running or int(getattr(self, "_cpa_jobs", 0) or 0) > 0:
+            self.log("[!] 当前已有任务在运行，请先停止")
+            self._toast("请先等当前任务结束", "warn")
+            return
+        if not self._begin_cpa_job():
+            return
+        self._sync_cpa_config_from_ui()
+        config["cpa_management_upload_enabled"] = True
+        self.cpa_management_upload_var.set(True)
+        save_config()
+        self.log("[cpa] 开始续期过期凭证并推送到 CPA …")
+        for name in ("acct_renew_btn", "acct_probe_btn"):
+            btn = getattr(self, name, None)
+            if btn is not None:
+                btn.configure(state="disabled")
+        self._renew_stop = False
+
+        def worker():
+            try:
+                import cpa_export
+                from cpa_xai.browser_confirm import shutdown_mint_browsers
+
+                result = cpa_export.renew_expired_and_push(
+                    config,
+                    only_expired=True,
+                    allow_browser=True,
+                    log_callback=lambda m: self.log(m),
+                    cancel=lambda: bool(getattr(self, "_renew_stop", False)),
+                )
+                self.log(
+                    f"[cpa] 续期结束: 成功 {result.get('renewed')}，"
+                    f"失败 {result.get('failed')}，跳过未过期 {result.get('skipped')} "
+                    f"methods={result.get('methods')}"
+                )
+                try:
+                    shutdown_mint_browsers()
+                except Exception:
+                    pass
+            except Exception as e:
+                self.log(f"[cpa] 续期异常: {e}")
+            finally:
+                def restore():
+                    for n in ("acct_renew_btn", "acct_probe_btn"):
+                        b = getattr(self, n, None)
+                        if b is not None:
+                            try:
+                                b.configure(state="normal")
+                            except Exception:
+                                pass
+                    self._end_cpa_job()
+                    self.refresh_accounts_list()
+
+                self.root.after(0, restore)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _remint_worker(self, email: str, password: str, sso: str, cfg: dict, row_info):
+        try:
+            import cpa_export
+            from cpa_xai.browser_confirm import shutdown_mint_browsers
+        except Exception as e:
+            self.log(f"[cpa] 导入失败: {e}")
+            self.root.after(0, lambda: (self._remint_btn_restore(row_info, email), self._end_cpa_job(email)))
+            return
+        logf = lambda m: self.log(m)
+        try:
+            result = cpa_export.renew_and_push(
+                email,
+                password,
+                sso,
+                config=cfg,
+                log_callback=logf,
+                allow_browser=True,
+            )
+            up = result.get("cpa_management_upload") or {}
+            up_err = result.get("cpa_management_upload_error")
+            if result.get("path"):
+                self.log(f"[cpa] 本地已写: {result.get('path')}")
+            if up:
+                self.log(f"[cpa] 已上传 CPA management: status={up.get('status')} name={up.get('name')}")
+            elif up_err:
+                self.log(f"[cpa] 上传失败: {up_err}")
+            if result.get("ok"):
+                self.log(f"[cpa] 完成: {result.get('path')}")
+                self.root.after(0, lambda: self._mark_row_minted(email))
+            elif result.get("skipped"):
+                self.log(f"[cpa] 跳过: {result.get('reason')}")
+            else:
+                self.log(f"[cpa] mint 未通过 probe: {result.get('error') or result}")
+                if result.get("path"):
+                    self.root.after(0, lambda: self._mark_row_minted(email))
+        except Exception as e:
+            self.log(f"[cpa] 异常: {e}")
+        finally:
+            try:
+                shutdown_mint_browsers()
+            except Exception:
+                pass
+            self.root.after(0, lambda: (self._remint_btn_restore(row_info, email), self._end_cpa_job(email)))
+
+    def _mark_row_minted(self, email: str):
+        self._acct_dirty = True
+        _cpa_status_cache["key"] = None
+        info = self._acct_rows.get(email.lower())
+        if info is None:
+            return
+        try:
+            info["btn"].configure(state="normal", text="续期")
+        except Exception:
+            pass
+        for key in ("model_btn", "test_btn", "push_btn", "del_btn"):
+            btn = info.get(key)
+            if btn is not None:
+                try:
+                    btn.configure(state="normal")
+                except Exception:
+                    pass
+        self._paint_row_status(email)
+
+    def _remint_btn_restore(self, row_info, email: str = ""):
+        info = self._acct_rows.get(email.lower()) if email else row_info
+        if info is None:
+            info = row_info
+        if info is None:
+            return
+        try:
+            info["btn"].configure(state="normal", text="续期")
+        except Exception:
+            pass
+        for key in ("model_btn", "test_btn", "push_btn", "del_btn"):
+            btn = info.get(key)
+            if btn is not None:
+                try:
+                    btn.configure(state="normal")
+                except Exception:
+                    pass
 
     def _hide_mail_widgets(self):
         for w in (
@@ -3630,34 +5727,23 @@ class GrokRegisterGUI:
             place(self._duck_lbl, self.api_key_entry)
 
     def _init_log_tags(self):
-        tb = self.log_text._textbox
-        tb.configure(
-            background=UI["log_bg"],
-            foreground=UI["ink"],
-            insertbackground=UI["ink"],
-            selectbackground=UI["primary_dim"],
-            relief="flat",
-            borderwidth=0,
-            highlightthickness=0,
-            padx=10,
-            pady=8,
-        )
+        tb = self._log_tb
         tags = {
-            "time": {"foreground": UI["time"]},
-            "thread": {"foreground": UI["thread"]},
-            "level_info": {"foreground": UI["info"]},
-            "level_ok": {"foreground": UI["success"]},
-            "level_warn": {"foreground": UI["warn"]},
-            "level_err": {"foreground": UI["error"]},
-            "level_cpa": {"foreground": UI["cpa"]},
-            "level_step": {"foreground": UI["accent"]},
-            "msg_info": {"foreground": UI["ink"]},
-            "msg_ok": {"foreground": UI["success"]},
-            "msg_warn": {"foreground": UI["warn"]},
-            "msg_err": {"foreground": UI["error"]},
-            "msg_cpa": {"foreground": "#E9D5FF"},
-            "msg_step": {"foreground": UI["ink"]},
-            "sep": {"foreground": UI["border"]},
+            "time": {"foreground": "#777971"},
+            "thread": {"foreground": "#A5A79F"},
+            "level_info": {"foreground": "#A5A79F", "background": "#242622"},
+            "level_ok": {"foreground": UI["log_ok"], "background": "#1B2A22"},
+            "level_warn": {"foreground": UI["log_warn"], "background": "#2A2618"},
+            "level_err": {"foreground": UI["log_err"], "background": "#2A1B1A"},
+            "level_cpa": {"foreground": UI["log_cpa"], "background": "#2A1E1A"},
+            "level_step": {"foreground": UI["log_step"], "background": "#242622"},
+            "msg_info": {"foreground": UI["log_ink"]},
+            "msg_ok": {"foreground": UI["log_ok"]},
+            "msg_warn": {"foreground": UI["log_warn"]},
+            "msg_err": {"foreground": UI["log_err"]},
+            "msg_cpa": {"foreground": UI["log_cpa"]},
+            "msg_step": {"foreground": UI["log_step"]},
+            "sep": {"foreground": "#3A3C37"},
         }
         for name, cfg in tags.items():
             tb.tag_configure(name, **cfg)
@@ -3710,67 +5796,85 @@ class GrokRegisterGUI:
     def log(self, message):
         self.ui_queue.put(("log", message))
 
-    def _append_log_line(self, message: str):
-        timestamp = datetime.datetime.now().strftime("%H:%M:%S")
-        thread, body = self._split_thread_prefix(message)
-        kind = self._classify_log(body)
-        level = self._level_label(kind)
-        level_tag = f"level_{kind}"
-        msg_tag = f"msg_{kind}"
-
-        tb = self.log_text._textbox
+    def _append_log_lines(self, messages: list):
+        tb = self._log_tb
         try:
             yview = tb.yview()
             at_bottom = bool(yview) and yview[1] >= 0.995
         except Exception:
             at_bottom = True
-
-        self.log_text.configure(state="normal")
-        tb.insert("end", timestamp, ("time",))
-        tb.insert("end", "  ", ("sep",))
-        if thread:
-            tb.insert("end", f"{thread:<3}", ("thread",))
-            tb.insert("end", " ", ("sep",))
-        else:
-            tb.insert("end", "    ", ("sep",))
-        tb.insert("end", level, (level_tag,))
-        tb.insert("end", "  ", ("sep",))
-        clean = body
-        for prefix in ("[+] ", "[-] ", "[!] ", "[*] ", "[cpa] "):
-            if clean.startswith(prefix):
-                clean = clean[len(prefix):]
-                break
-        tb.insert("end", clean + "\n", (msg_tag,))
-        self._log_line_count += 1
-        if self._log_line_count > 4000:
-            tb.delete("1.0", "500.0")
-            self._log_line_count = 3500
+        tb.configure(state="normal")
+        now = datetime.datetime.now().strftime("%H:%M:%S")
+        for message in messages:
+            thread, body = self._split_thread_prefix(message)
+            kind = self._classify_log(body)
+            level = self._level_label(kind).strip()
+            tb.insert("end", now + " ", ("time",))
+            if thread:
+                tb.insert("end", thread + " ", ("thread",))
+            tb.insert("end", f" {level} ", (f"level_{kind}",))
+            tb.insert("end", "  ", ("sep",))
+            clean = body
+            for prefix in ("[+] ", "[-] ", "[!] ", "[*] ", "[cpa] "):
+                if clean.startswith(prefix):
+                    clean = clean[len(prefix):]
+                    break
+            tb.insert("end", clean + "\n", (f"msg_{kind}",))
+            self._log_line_count += 1
+        if self._log_line_count > 2500:
+            tb.delete("1.0", "400.0")
+            self._log_line_count = 2100
         if at_bottom:
             tb.see("end")
-        self.log_text.configure(state="disabled")
+        tb.configure(state="disabled")
 
     def _drain_ui_queue(self):
-        try:
-            while True:
+        logs: list[str] = []
+        stats = False
+        running = None
+        for _ in range(60):
+            try:
                 kind, payload = self.ui_queue.get_nowait()
-                if kind == "log":
-                    self._append_log_line(str(payload))
-                elif kind == "stats":
-                    self._paint_stats()
-                elif kind == "running":
-                    self._apply_running_ui(bool(payload))
-        except queue.Empty:
+            except queue.Empty:
+                break
+            if kind == "log":
+                logs.append(str(payload))
+            elif kind == "stats":
+                stats = True
+            elif kind == "running":
+                running = bool(payload)
+        try:
+            if logs:
+                self._append_log_lines(logs)
+            if stats:
+                self._paint_stats()
+            if running is not None:
+                self._apply_running_ui(running)
+        except Exception:
             pass
         try:
-            self.root.after(80, self._drain_ui_queue)
+            self.root.after(50, self._drain_ui_queue)
         except Exception:
             pass
 
     def clear_log(self):
-        self.log_text.configure(state="normal")
-        self.log_text.delete("1.0", "end")
-        self.log_text.configure(state="disabled")
+        tb = self._log_tb
+        tb.configure(state="normal")
+        tb.delete("1.0", "end")
+        tb.configure(state="disabled")
         self._log_line_count = 0
+        self._toast("日志已清空", "info")
+
+    def _copy_all_log(self):
+        try:
+            text = self._log_tb.get("1.0", "end-1c")
+        except Exception as e:
+            self._toast(f"读取日志失败: {e}", "err")
+            return
+        if not (text or "").strip():
+            self._toast("日志是空的", "warn")
+            return
+        self._copy_to_clip(text, "全部日志")
 
     def update_stats(self):
         self.ui_queue.put(("stats", None))
@@ -3788,157 +5892,165 @@ class GrokRegisterGUI:
 
     def _apply_running_ui(self, running):
         self.is_running = running
-        if running:
-            self.start_btn.configure(state="disabled")
-            self.stop_btn.configure(state="normal")
-            self.status_var.set("运行中")
-            self.status_chip.configure(
-                text="  运行中  ",
-                text_color=UI["info"],
-                fg_color=UI["chip_run"],
-            )
-        else:
-            self.start_btn.configure(state="normal")
-            self.stop_btn.configure(state="disabled")
-            self.status_var.set("就绪")
-            self.status_chip.configure(
-                text="  就绪  ",
-                text_color=UI["success"],
-                fg_color=UI["chip_ok"],
-            )
+        try:
+            if running:
+                self.start_btn.configure(state="disabled")
+                self.stop_btn.configure(state="normal")
+                self.status_var.set("运行中")
+                self.status_chip.configure(
+                    text="  运行中  ",
+                    text_color=UI["info"],
+                    fg_color=UI["chip_run"],
+                )
+            else:
+                self.start_btn.configure(state="normal")
+                self.stop_btn.configure(state="disabled")
+                self.status_var.set("就绪")
+                self.status_chip.configure(
+                    text="  就绪  ",
+                    text_color=UI["success"],
+                    fg_color=UI["chip_ok"],
+                )
+        except Exception:
+            pass
 
     def _maybe_show_tutorial_on_start(self):
         if bool(config.get("show_tutorial_on_start", True)):
             self.show_tutorial()
 
-    def _tutorial_text(self):
-        return """欢迎使用 Grok 注册机。建议按下面顺序填写（从最关键到可选）：
-
-【第一步：先确定邮箱后端信息从哪里来】
-如果你使用 cloudflare 模式（你当前主要是这套），先去你的临时邮箱服务配置接口查信息：
-- 常见接口: /open_api/settings、/api/settings、/health_check
-- 重点字段:
-  - api_base（对应本工具的 Cloudflare API Base）
-  - domains / defaultDomains（可用域名）
-  - needAuth（是否需要鉴权）
-  - admin_password 或 api_key（需要鉴权时使用）
-  - provider.type（应为 cloudflare_temp_email）
-
-【第二步：先填最小可运行配置】
-1) 邮箱服务商
-- duckmail: 需要 DuckMail API Key
-- yyds: 需要 YYDS API Key 或 JWT
-- cloudflare: 需要 Cloudflare API Base（cloudflare_temp_email 临时邮箱）
-- cloudmail: 需要 CloudMail URL + 密码 + defaultDomains（maillab/cloud-mail 完整邮箱）
-
-2) Cloudflare API Base（cloudflare 模式必填）
-- 示例: https://xxxx.pages.dev
-- 填写规则: 与 settings 接口中的 api_base 保持一致
-
-3) 默认域名(defaultDomains)
-- 填写你要优先使用的域名
-- 支持单域名或逗号分隔多域名轮换
-- 示例: a.com,b.com
-
-4) CF 路径(domains/accounts/token/messages)
-- 必须与后端真实路由一致
-- 常见新路径:
-  - /api/domains,/api/new_address,/api/token,/api/mails
-- 常见旧路径:
-  - /domains,/accounts,/token,/messages
-
-5) Cloudflare API Key / 鉴权模式
-- needAuth=false: 通常鉴权模式选 none，key 可留空
-- needAuth=true: 按后端要求填 key，并选择 bearer/x-api-key/query-key
-
-6) CloudMail 模式配置（maillab/cloud-mail 部署）
-- CloudMail URL: 你的 Worker 地址，如 https://mail.xxx.workers.dev
-- CloudMail 管理员邮箱: 管理员账号，如 admin@yourdomain.com
-- CloudMail 管理员密码: 管理员密码（用于获取公开 API token 查询邮件）
-- defaultDomains: 必须填写可用域名，如 yourdomain.com
-- 前提: CloudMail 管理面板需关闭注册验证码（Turnstile），或确保注册接口可用
-- 邮件获取: 通过 /api/public/emailList 公开接口查询，自动刷新 token
-
-【第三步：并发与稳定性】
-6) 注册数量 — 本次要注册的总账号数
-7) 并发线程 — 建议先 3-6 稳定后再升到 10
-8) 代理（可选）— 不填=直连，示例: http://127.0.0.1:7890
-9) 注册后开启 NSFW — 勾选后成功账号会自动调用接口开启对应设置
-
-【第四步：grok2api 入池（可选）】
-10) grok2api 本地自动入池 — 开启后把成功 sso 自动写入本地池
-11) grok2api 池名 — ssoBasic 或 ssoSuper
-12) grok2api 远端自动入池 — 开启后调用远端管理接口自动加 token
-
-【第五步：CPA · OIDC 导出（免费 Grok 4.5）】
-13) 注册成功后 mint OIDC — 写出 cpa_auths/xai-*.json（默认开）
-14) 导出目录 — 本地归档路径，默认 ./cpa_auths
-15) CPA 代理 — 空则沿用上方代理；mint 专用可单独填
-16) Base URL — 必须是 https://cli-chat-proxy.grok.com/v1
-17) 复制到热加载目录 — 可选，拷到 CLIProxyAPI auth-dir
-18) 上传到 CPA management — 可选，远程管理接口
-
-【最后：快速自检】
-1) 先设置: 注册数量=1，并发线程=1
-2) 点开始后看日志是否出现：
-- 已创建邮箱: xxx@你的域名
-- Cloudflare/CloudMail 本轮邮件数量: ...
-- 从邮件中提取到验证码: ...
-3) 若第一步就失败：
-- cloudflare 模式: 检查 API Base / CF 路径 / 鉴权模式
-- cloudmail 模式: 检查 URL / 密码 / defaultDomains / 注册接口是否可用
-
-提示:
-- 点“开始注册”会自动保存当前配置到 config.json。
-- 如果关闭了启动教程，可随时点主界面的“教程”按钮重新打开。"""
-
-    def show_tutorial(self):
+    def show_tutorial(self, chapter_id: str | None = None):
         if self._tutorial_window is not None:
             try:
                 if self._tutorial_window.winfo_exists():
                     self._tutorial_window.lift()
                     self._tutorial_window.focus_force()
+                    if chapter_id:
+                        self._guide_show(chapter_id)
                     return
             except Exception:
                 self._tutorial_window = None
 
+        from ui_guide import CHAPTERS
+
         win = ctk.CTkToplevel(self.root)
         self._tutorial_window = win
-        win.title("使用教程")
-        win.geometry("760x620")
-        win.minsize(680, 520)
+        win.title("使用指引")
+        win.minsize(860, 600)
         win.configure(fg_color=UI["bg"])
+        self._center_window(win, 920, 640)
         try:
             win.transient(self.root)
         except Exception:
             pass
 
-        frame = ctk.CTkFrame(win, fg_color=UI["bg"])
-        frame.pack(fill="both", expand=True, padx=16, pady=16)
+        self._guide_index = 0
+        self._guide_nav: list = []
+        state = {"idx": 0}
 
-        ctk.CTkLabel(
-            frame, text="使用教程", font=FONT_TITLE, text_color=UI["ink"], anchor="w"
-        ).pack(fill="x", pady=(0, 10))
+        shell = ctk.CTkFrame(win, fg_color=UI["bg"])
+        shell.pack(fill="both", expand=True, padx=16, pady=16)
+        shell.grid_rowconfigure(1, weight=1)
+        shell.grid_columnconfigure(1, weight=1)
 
-        txt = ctk.CTkTextbox(
-            frame,
+        head = ctk.CTkFrame(shell, fg_color="transparent")
+        head.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+        ctk.CTkLabel(head, text="使用指引", font=FONT_TITLE, text_color=UI["ink"]).pack(side="left")
+        self._guide_progress = tk.StringVar(value="")
+        ctk.CTkLabel(head, textvariable=self._guide_progress, font=FONT_HINT, text_color=UI["muted"]).pack(
+            side="right"
+        )
+
+        nav = ctk.CTkFrame(
+            shell, fg_color=UI["surface2"], border_width=1, border_color=UI["border"], corner_radius=R, width=176
+        )
+        nav.grid(row=1, column=0, sticky="ns", padx=(0, 12))
+
+        panel = ctk.CTkFrame(
+            shell, fg_color=UI["surface_raised"], border_width=1, border_color=UI["border"], corner_radius=R
+        )
+        panel.grid(row=1, column=1, sticky="nsew")
+        panel.grid_rowconfigure(2, weight=1)
+        panel.grid_columnconfigure(0, weight=1)
+
+        self._guide_title = ctk.CTkLabel(
+            panel, text="", font=FONT_SECTION, text_color=UI["ink"], anchor="w"
+        )
+        self._guide_title.grid(row=0, column=0, sticky="ew", padx=16, pady=(14, 0))
+        self._guide_summary = ctk.CTkLabel(
+            panel, text="", font=FONT_HINT, text_color=UI["muted"], anchor="w"
+        )
+        self._guide_summary.grid(row=1, column=0, sticky="ew", padx=16, pady=(2, 8))
+        body = ctk.CTkTextbox(
+            panel,
             font=FONT_UI,
-            fg_color=UI["surface"],
+            fg_color=UI["surface2"],
             text_color=UI["ink"],
-            border_width=1,
-            border_color=UI["border"],
-            corner_radius=10,
+            border_width=0,
+            corner_radius=R,
             wrap="word",
         )
-        txt.pack(fill="both", expand=True)
-        txt.insert("1.0", self._tutorial_text())
-        txt.configure(state="disabled")
+        body.grid(row=2, column=0, sticky="nsew", padx=12, pady=(0, 10))
+        self._guide_body = body
 
-        footer = ctk.CTkFrame(frame, fg_color="transparent")
-        footer.pack(fill="x", pady=(10, 0))
+        def paint(idx: int):
+            idx = max(0, min(idx, len(CHAPTERS) - 1))
+            state["idx"] = idx
+            ch = CHAPTERS[idx]
+            self._guide_index = idx
+            self._guide_progress.set(f"{idx + 1} / {len(CHAPTERS)}")
+            self._guide_title.configure(text=ch["title"])
+            self._guide_summary.configure(text=ch.get("summary") or "")
+            body.configure(state="normal")
+            body.delete("1.0", "end")
+            body.insert("1.0", (ch.get("body") or "").strip() + "\n")
+            body.configure(state="disabled")
+            for i, btn in enumerate(self._guide_nav):
+                on = i == idx
+                try:
+                    btn.configure(
+                        fg_color=(UI["accent"] if on else "transparent"),
+                        text_color=(UI["accent_ink"] if on else UI["ink"]),
+                    )
+                except Exception:
+                    pass
+            tab = ch.get("tab")
+            if tab:
+                go_btn.configure(state="normal", text=f"去「{ {'config':'配置','accounts':'账号','log':'日志'}.get(tab, tab) }」页")
+            else:
+                go_btn.configure(state="disabled", text="本章无对应页")
+            prev_btn.configure(state=("disabled" if idx <= 0 else "normal"))
+            next_btn.configure(state=("disabled" if idx >= len(CHAPTERS) - 1 else "normal"))
 
+        def go_tab():
+            ch = CHAPTERS[state["idx"]]
+            tab = ch.get("tab")
+            if tab:
+                self._select_tab(tab)
+                try:
+                    win.lift()
+                except Exception:
+                    pass
+
+        for i, ch in enumerate(CHAPTERS):
+            b = ctk.CTkButton(
+                nav,
+                text=ch["title"],
+                height=32,
+                corner_radius=1,
+                fg_color="transparent",
+                hover_color=UI["button_hover"],
+                text_color=UI["ink"],
+                font=FONT_UI_SM,
+                anchor="w",
+                command=lambda n=i: paint(n),
+            )
+            b.pack(fill="x", padx=6, pady=(6 if i == 0 else 2, 0))
+            self._guide_nav.append(b)
+
+        footer = ctk.CTkFrame(shell, fg_color="transparent")
+        footer.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(10, 0))
         dont_show_var = tk.BooleanVar(value=not bool(config.get("show_tutorial_on_start", True)))
-        chk = self._check(footer, "以后不再自动显示本教程", dont_show_var)
+        chk = self._check(footer, "以后不再自动显示", dont_show_var)
         chk.pack(side="left")
 
         def on_close():
@@ -3950,20 +6062,30 @@ class GrokRegisterGUI:
                 pass
             self._tutorial_window = None
 
-        close_btn = ctk.CTkButton(
-            footer,
-            text="关闭",
-            width=88,
-            height=34,
-            corner_radius=8,
-            fg_color=UI["primary"],
-            hover_color=UI["primary_hover"],
-            text_color="#FFFFFF",
-            font=FONT_UI_BOLD,
-            command=on_close,
-        )
-        close_btn.pack(side="right")
+        go_btn = self._ghost_btn(footer, "去这一页", go_tab, width=120, height=32)
+        go_btn.pack(side="right")
+        next_btn = self._primary_btn(footer, "下一章", lambda: paint(state["idx"] + 1), width=80, height=32)
+        next_btn.pack(side="right", padx=(0, 8))
+        prev_btn = self._ghost_btn(footer, "上一章", lambda: paint(state["idx"] - 1), width=80, height=32)
+        prev_btn.pack(side="right", padx=(0, 8))
+        self._primary_btn(footer, "关闭", on_close, width=72, height=32).pack(side="right", padx=(0, 8))
+
+        def _guide_show(cid: str):
+            from ui_guide import chapter_index
+
+            paint(chapter_index(cid))
+
+        self._guide_show = _guide_show
         win.protocol("WM_DELETE_WINDOW", on_close)
+        win.bind("<Escape>", lambda _e: on_close())
+        win.bind("<Left>", lambda _e: paint(state["idx"] - 1))
+        win.bind("<Right>", lambda _e: paint(state["idx"] + 1))
+        start = 0
+        if chapter_id:
+            from ui_guide import chapter_index
+
+            start = chapter_index(chapter_id)
+        paint(start)
 
     def should_stop(self):
         return self.stop_requested or not self.is_running
@@ -3971,6 +6093,10 @@ class GrokRegisterGUI:
     def start_registration(self):
         if self.is_running:
             self.log("[!] 当前已有任务在运行")
+            return
+        if int(getattr(self, "_cpa_jobs", 0) or 0) > 0:
+            self.log("[!] 续期 / 探测还在进行，请稍后再注册")
+            self._toast("请先等续期或探测结束", "warn")
             return
 
         config["email_provider"] = self.email_provider_var.get().strip() or "duckmail"
@@ -3990,62 +6116,61 @@ class GrokRegisterGUI:
         config["grok2api_remote_app_key"] = self.grok2api_remote_key_var.get().strip()
         config["defaultDomains"] = self.default_domains_var.get().strip()
         config["enable_nsfw"] = bool(self.nsfw_var.get())
-        # CPA / OIDC
-        config["cpa_export_enabled"] = bool(self.cpa_export_enabled_var.get())
-        config["cpa_auth_dir"] = self.cpa_auth_dir_var.get().strip() or "./cpa_auths"
-        config["cpa_proxy"] = self.cpa_proxy_var.get().strip()
-        config["cpa_base_url"] = self.cpa_base_url_var.get().strip() or "https://cli-chat-proxy.grok.com/v1"
-        config["cpa_headless"] = bool(self.cpa_headless_var.get())
-        config["cpa_probe_after_write"] = bool(self.cpa_probe_var.get())
-        config["cpa_copy_to_hotload"] = bool(self.cpa_copy_to_hotload_var.get())
-        config["cpa_hotload_dir"] = self.cpa_hotload_dir_var.get().strip()
-        config["cpa_management_upload_enabled"] = bool(self.cpa_management_upload_var.get())
-        config["cpa_management_base"] = self.cpa_management_base_var.get().strip()
-        config["cpa_management_key"] = self.cpa_management_key_var.get().strip()
-        try:
-            config["cpa_mint_timeout_sec"] = max(30, int(self.cpa_mint_timeout_var.get()))
-        except Exception:
-            config["cpa_mint_timeout_sec"] = 300
+        self._sync_cpa_config_from_ui()
+        if config.get("clash_random_enabled") and not str(config.get("clash_random_keyword") or "").strip():
+            self.log("[!] 已打开随机切换，必须填写关键字，例如 香港 / 日本 / JP")
+            self._toast("随机切换必须填写关键字", "err")
+            return
         try:
             config["register_threads"] = max(1, min(10, int(self.thread_var.get())))
         except Exception:
             config["register_threads"] = 1
         try:
-            config["register_count"] = max(1, int(self.count_var.get()))
+            count = int(self.count_var.get())
         except Exception:
-            pass
+            self.log("[!] 注册数量无效")
+            self._toast("注册数量无效", "err")
+            return
+        if count < 1:
+            self.log("[!] 注册数量至少为 1")
+            self._toast("注册数量至少为 1", "err")
+            return
+        config["register_count"] = count
         raw_paths = [x.strip() for x in self.cloudflare_paths_var.get().split(",") if x.strip()]
         if len(raw_paths) >= 4:
             config["cloudflare_path_domains"] = raw_paths[0] if raw_paths[0].startswith("/") else ("/" + raw_paths[0])
             config["cloudflare_path_accounts"] = raw_paths[1] if raw_paths[1].startswith("/") else ("/" + raw_paths[1])
             config["cloudflare_path_token"] = raw_paths[2] if raw_paths[2].startswith("/") else ("/" + raw_paths[2])
             config["cloudflare_path_messages"] = raw_paths[3] if raw_paths[3].startswith("/") else ("/" + raw_paths[3])
-        save_config()
+        if config["email_provider"] in ("duckmail", "yyds") and not config.get("duckmail_api_key"):
+            self.log("[!] 请先填写邮箱 API Key")
+            self._toast("先填邮箱 API Key", "err")
+            return
         if config["email_provider"] == "cloudflare" and not config["cloudflare_api_base"]:
             self.log("[!] Cloudflare 模式需要先填写 Cloudflare API Base")
+            self._toast("先填 Cloudflare API Base", "err")
             return
         if config["email_provider"] == "cloudmail":
             if not config.get("cloudmail_url"):
                 self.log("[!] CloudMail 模式需要先填写 CloudMail URL")
+                self._toast("先填 CloudMail URL", "err")
                 return
             if not config.get("cloudmail_admin_email"):
                 self.log("[!] CloudMail 模式需要先填写 CloudMail 管理员邮箱")
+                self._toast("先填 CloudMail 管理员邮箱", "err")
                 return
             if not config.get("cloudmail_password"):
                 self.log("[!] CloudMail 模式需要先填写 CloudMail 管理员密码")
+                self._toast("先填 CloudMail 管理员密码", "err")
                 return
-        try:
-            count = int(self.count_var.get())
-        except Exception:
-            self.log("[!] 注册数量无效")
-            return
+        save_config()
         self.stop_requested = False
         self.success_count = 0
         self.fail_count = 0
         self.results = []
         now = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         self.accounts_output_file = os.path.join(
-            os.path.dirname(__file__), f"accounts_{now}.txt"
+            _runtime_dir(), f"accounts_{now}.txt"
         )
         self.total_var.set(str(count))
         self.update_stats()
@@ -4054,6 +6179,8 @@ class GrokRegisterGUI:
         self.output_var.set(f"输出: {self.accounts_output_file}")
         self.log(f"[*] 配置已保存，开始执行。目标数量: {count}，并发线程: {worker_count}")
         self.log(f"[*] 成功账号将实时保存到: {self.accounts_output_file}")
+        self._toast(f"开始注册  {count} 个 · {worker_count} 并发", "info")
+        self._select_tab("log")
         threading.Thread(
             target=self.run_registration,
             args=(count, worker_count),
@@ -4062,7 +6189,9 @@ class GrokRegisterGUI:
 
     def stop_registration(self):
         self.stop_requested = True
+        self._renew_stop = True
         self.log("[!] 用户停止注册")
+        self._toast("已请求停止，当前步骤结束后收尾", "warn")
 
     def _run_single_registration(self, idx, total, logf):
         email = ""
@@ -4077,7 +6206,7 @@ class GrokRegisterGUI:
             email, dev_token = fill_email_and_submit(log_callback=logf, cancel_callback=self.should_stop)
             logf(f"[*] 邮箱: {email}")
             try:
-                with open(os.path.join(os.path.dirname(__file__), "mail_credentials.txt"), "a", encoding="utf-8") as f:
+                with open(os.path.join(_runtime_dir(), "mail_credentials.txt"), "a", encoding="utf-8") as f:
                     f.write(f"{email}\t{dev_token}\n")
             except Exception:
                 pass
@@ -4113,6 +6242,7 @@ class GrokRegisterGUI:
                 logf(f"[Debug] 保存账号文件失败: {file_exc}")
         add_token_to_grok2api_pools(sso, email=email, log_callback=logf)
         logf(f"[+] 注册成功: {email}")
+        self._acct_dirty = True
         if config.get("cpa_export_enabled", True):
             try:
                 import cpa_export
@@ -4134,15 +6264,20 @@ class GrokRegisterGUI:
                     config=config,
                     log_callback=logf,
                 )
+                if result.get("path"):
+                    logf(f"[cpa] 本地已写: {result.get('path')}")
+                up = result.get("cpa_management_upload") or {}
+                up_err = result.get("cpa_management_upload_error")
+                if up:
+                    logf(f"[cpa] 已上传 CPA management: {up.get('name') or up}")
+                elif up_err:
+                    logf(f"[cpa] 上传失败: {up_err}")
                 if result.get("ok"):
                     logf(f"[cpa] 完成: {result.get('path')}")
-                    up = result.get("cpa_management_upload") or {}
-                    if up:
-                        logf(f"[cpa] 已上传 CPA management: {up}")
                 elif result.get("skipped"):
                     logf(f"[cpa] 跳过: {result.get('reason')}")
                 else:
-                    logf(f"[cpa] 失败: {result.get('error') or result}")
+                    logf(f"[cpa] mint 未通过 probe: {result.get('error') or result}")
             except Exception as cpa_exc:
                 logf(f"[cpa] 异常: {cpa_exc}")
         else:
@@ -4161,6 +6296,11 @@ class GrokRegisterGUI:
                     break
                 logf(f"--- 开始第 {idx}/{total} 个账号 ---")
                 try:
+                    if config.get("clash_random_enabled"):
+                        if not getattr(self, "_clash_switch_lock", None):
+                            self._clash_switch_lock = threading.Lock()
+                        with self._clash_switch_lock:
+                            self._switch_clash_random_sync(logf)
                     self._run_single_registration(idx, total, logf)
                 except RegistrationCancelled:
                     logf("[!] 注册被用户停止")
@@ -4191,21 +6331,36 @@ class GrokRegisterGUI:
             start_interval = 0.8
         if start_interval < 0:
             start_interval = 0.0
-        for wid in range(1, worker_count + 1):
-            t = threading.Thread(target=self._worker_loop, args=(wid, count, task_queue), daemon=True)
-            workers.append(t)
-            t.start()
-            if wid < worker_count and start_interval > 0:
-                sleep_with_cancel(start_interval, self.should_stop)
-        for t in workers:
-            t.join()
-        self._set_running_ui(False)
-        self.log("[*] 任务结束")
+        try:
+            for wid in range(1, worker_count + 1):
+                if self.should_stop():
+                    break
+                t = threading.Thread(target=self._worker_loop, args=(wid, count, task_queue), daemon=True)
+                workers.append(t)
+                t.start()
+                if wid < worker_count and start_interval > 0:
+                    sleep_with_cancel(start_interval, self.should_stop)
+            for t in workers:
+                t.join()
+        except RegistrationCancelled:
+            self.log("[!] 启动阶段已停止")
+            for t in workers:
+                t.join(timeout=1.0)
+        except Exception as e:
+            self.log(f"[!] 调度异常: {e}")
+        finally:
+            self._set_running_ui(False)
+            self._acct_dirty = True
+            self.log("[*] 任务结束")
+            kind = "ok" if self.fail_count == 0 else "warn"
+            self._toast(f"任务结束  成功 {self.success_count}  失败 {self.fail_count}", kind)
 
 
 def main():
-    ctk.set_appearance_mode("dark")
-    ctk.set_default_color_theme("dark-blue")
+    load_config()
+    theme = apply_ui_theme(str(config.get("ui_theme") or "light"))
+    ctk.set_appearance_mode("dark" if theme == "dark" else "light")
+    ctk.set_default_color_theme("green")
     root = ctk.CTk()
     app = GrokRegisterGUI(root)
     root.mainloop()

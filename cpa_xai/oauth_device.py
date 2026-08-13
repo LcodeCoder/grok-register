@@ -199,3 +199,44 @@ def poll_device_token(
         log(f"oauth poll unexpected HTTP {status}: {body!r}")
         time.sleep(sleep_for)
     raise OAuthDeviceError("device auth timed out waiting for user approval")
+
+
+def refresh_access_token(
+    refresh_token: str,
+    *,
+    client_id: str = CLIENT_ID,
+    timeout: float = 30.0,
+    proxy: str | None = None,
+) -> TokenResult:
+    """Exchange a refresh_token for a new access/refresh pair."""
+    refresh_token = (refresh_token or "").strip()
+    if not refresh_token:
+        raise OAuthDeviceError("refresh_token 为空")
+    status, body = _post_form(
+        TOKEN_URL,
+        {
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+            "client_id": client_id,
+        },
+        timeout=timeout,
+        proxy=proxy,
+    )
+    if status != 200 or not isinstance(body, dict) or not body.get("access_token"):
+        err = ""
+        desc = ""
+        if isinstance(body, dict):
+            err = str(body.get("error") or "")
+            desc = str(body.get("error_description") or "")
+        raise OAuthDeviceError(
+            f"refresh failed HTTP {status}: {err or body!r} {desc}".strip()
+        )
+    new_refresh = str(body.get("refresh_token") or refresh_token).strip()
+    return TokenResult(
+        access_token=str(body["access_token"]).strip(),
+        refresh_token=new_refresh,
+        id_token=(str(body["id_token"]).strip() if body.get("id_token") else None),
+        token_type=str(body.get("token_type") or "Bearer"),
+        expires_in=int(body.get("expires_in") or 21600),
+        raw=body,
+    )

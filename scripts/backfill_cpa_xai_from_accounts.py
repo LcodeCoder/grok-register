@@ -216,8 +216,11 @@ def main() -> int:
             log=log,
         )
         results.append(r)
-        if r.get("ok") and r.get("path"):
-            ok_n += 1
+        if r.get("path"):
+            if r.get("ok"):
+                ok_n += 1
+            else:
+                fail_n += 1
             # mirror into CPA auth-dir
             if args.cpa_dir:
                 src = Path(r["path"])

@@ -43,7 +43,10 @@ def probe_models(
                 "ok": True,
                 "status": getattr(resp, "status", 200),
                 "model_ids": ids,
-                "has_grok_45": any(i == "grok-4.5" for i in ids),
+                "has_grok_45": any(
+                    isinstance(i, str) and ("grok-4.5" in i or "grok-4.6" in i)
+                    for i in ids
+                ),
             }
     except urllib.error.HTTPError as e:
         return {

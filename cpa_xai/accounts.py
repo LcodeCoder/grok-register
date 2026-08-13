@@ -36,6 +36,72 @@ def parse_accounts_file(path: str | Path) -> list[AccountLine]:
     return out
 
 
+def iter_account_files(root: str | Path | None = None) -> list[Path]:
+    """accounts_cli.txt + accounts_*.txt under the register-machine root."""
+    base = Path(root).expanduser().resolve() if root else Path(__file__).resolve().parent.parent
+    files: list[Path] = []
+    try:
+        for path in base.iterdir():
+            if not path.is_file() or path.suffix.lower() != ".txt":
+                continue
+            if path.name == "accounts_cli.txt" or path.name.startswith("accounts_"):
+                files.append(path)
+    except OSError:
+        return []
+
+    def _mtime_key(path: Path) -> tuple[float, str]:
+        try:
+            return (path.stat().st_mtime, path.name)
+        except OSError:
+            return (0.0, path.name)
+
+    files.sort(key=_mtime_key)
+    return files
+
+
+def load_registered_accounts(root: str | Path | None = None) -> list[AccountLine]:
+    """Merge accounts_cli.txt + accounts_*.txt. Latest mtime wins per email."""
+    by_email: dict[str, AccountLine] = {}
+    for path in iter_account_files(root):
+        for acc in parse_accounts_file(path):
+            by_email[acc.email.lower()] = acc
+    return list(reversed(by_email.values()))
+
+
+def _line_email(line: str) -> str:
+    s = line.strip()
+    if not s or s.startswith("#"):
+        return ""
+    return s.split("----", 1)[0].strip().lower()
+
+
+def remove_registered_account(root: str | Path | None, email: str) -> dict:
+    """Strip email from every accounts ledger file. Returns {email, files, lines}."""
+    target = (email or "").strip().lower()
+    result = {"email": (email or "").strip(), "files": [], "lines": 0}
+    if not target:
+        return result
+    for path in iter_account_files(root):
+        raw = path.read_text(encoding="utf-8", errors="replace")
+        newline = "\r\n" if "\r\n" in raw else "\n"
+        kept: list[str] = []
+        removed = 0
+        for line in raw.splitlines():
+            if _line_email(line) == target:
+                removed += 1
+                continue
+            kept.append(line)
+        if not removed:
+            continue
+        text = newline.join(kept)
+        if text:
+            text += newline
+        path.write_text(text, encoding="utf-8")
+        result["files"].append(str(path))
+        result["lines"] += removed
+    return result
+
+
 def existing_cpa_emails(auth_dir: str | Path) -> set[str]:
     """Emails already present as xai-*.json in auth_dir."""
     auth_dir = Path(auth_dir)

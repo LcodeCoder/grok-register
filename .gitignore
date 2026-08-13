@@ -4,17 +4,22 @@ __pycache__/
 *.pyd
 .venv/
 dist/
+build/
+.idea/
 
 # secrets / local runtime
 config.json
 config.local.json
 config.json.bak*
 .env
+accounts_cli.txt
 accounts_*.txt
 emails_used.txt
+emails_error.txt
 mail_credentials.txt
 cpa_auths/
 cookies/
 screenshots/
+logtest
 *.log
 *.bak

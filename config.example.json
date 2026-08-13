@@ -1,0 +1,68 @@
+{
+    "//_readme": "复制本文件为 config.json 后填写。以 // 或 # 开头的键是注释，程序加载时忽略。",
+    "//_gui": "也可以不先复制：直接打开 grokLcode，在「配置」页填写，点开始会自动保存 config.json。",
+
+    "email_provider": "cloudflare",
+    "//email_provider": "duckmail | yyds | cloudflare | cloudmail",
+
+    "register_count": 1,
+    "register_threads": 1,
+    "thread_start_interval": 0.8,
+    "enable_nsfw": true,
+    "proxy": "http://127.0.0.1:7890",
+    "//proxy": "注册 Chromium + 邮箱 HTTP。空=直连。xAI 通常需要代理。",
+
+    "duckmail_api_key": "",
+    "yyds_api_key": "",
+
+    "cloudflare_api_base": "",
+    "//cloudflare_api_base": "临时邮箱服务 api_base，如 https://xxxx.pages.dev",
+    "cloudflare_api_key": "",
+    "cloudflare_auth_mode": "bearer",
+    "//cloudflare_auth_mode": "query-key | bearer | x-api-key | none",
+    "cloudflare_path_domains": "/api/domains",
+    "cloudflare_path_accounts": "/api/new_address",
+    "cloudflare_path_token": "/api/token",
+    "cloudflare_path_messages": "/api/mails",
+    "defaultDomains": "",
+    "//defaultDomains": "逗号分隔，如 a.com,b.com",
+
+    "cloudmail_url": "",
+    "cloudmail_admin_email": "",
+    "cloudmail_password": "",
+
+    "clash_api_base": "http://127.0.0.1:9097",
+    "clash_api_secret": "",
+    "clash_group": "",
+    "clash_random_enabled": false,
+    "clash_random_keyword": "",
+
+    "grok2api_auto_add_local": false,
+    "grok2api_local_token_file": "",
+    "grok2api_pool_name": "ssoBasic",
+    "grok2api_auto_add_remote": false,
+    "grok2api_remote_base": "",
+    "grok2api_remote_app_key": "",
+
+    "cpa_export_enabled": true,
+    "cpa_auth_dir": "./cpa_auths",
+    "cpa_copy_to_hotload": false,
+    "cpa_hotload_dir": "",
+    "cpa_base_url": "https://cli-chat-proxy.grok.com/v1",
+    "//cpa_base_url": "必须是 cli-chat-proxy，不要填 api.x.ai",
+    "cpa_proxy": "",
+    "//cpa_proxy": "空则沿用 proxy；direct/none/off 表示铸造时直连",
+    "cpa_management_upload_enabled": false,
+    "cpa_management_base": "",
+    "cpa_management_key": "",
+    "cpa_headless": false,
+    "cpa_force_standalone": true,
+    "cpa_mint_timeout_sec": 300,
+    "cpa_mint_required": false,
+    "cpa_probe_after_write": true,
+    "cpa_mint_browser_reuse": true,
+
+    "show_tutorial_on_start": true,
+    "ui_theme": "light",
+    "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36"
+}

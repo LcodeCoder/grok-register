@@ -1,0 +1,13 @@
+grokLcode — how to run
+======================
+
+1. Extract the WHOLE zip into a folder. Do not open the exe from inside the zip.
+2. Double-click grokLcode.exe (first launch unpacks itself, wait ~10-20 seconds).
+3. Google Chrome must be installed.
+4. config.json and account files are written next to the exe.
+
+If you see "Failed to load Python DLL" / missing module:
+  - You must extract the zip first (old folder-style packs also need the _internal folder).
+  - Install VC++ 2015-2022 x64:
+    https://aka.ms/vs/17/release/vc_redist.x64.exe
+  - Check antivirus quarantine.

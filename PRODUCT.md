@@ -10,7 +10,7 @@ product
 
 ## Product Purpose
 
-Grok 注册机桌面控制台。核心任务：配置邮箱源 → 并发注册 → 实时看日志 → 落盘 accounts 与 cpa_auths。成功标准是一次配置、稳定跑完、日志一眼能分出步骤/成功/失败。
+grokLcode 桌面控制台。核心任务：配置邮箱源 → 并发注册 → 实时看日志 → 落盘 accounts 与 cpa_auths。成功标准是一次配置、稳定跑完、日志一眼能分出步骤/成功/失败。
 
 ## Brand Personality
 
@@ -32,4 +32,4 @@ Grok 注册机桌面控制台。核心任务：配置邮箱源 → 并发注册 
 
 ## Accessibility & Inclusion
 
-深色模式为主；正文对比 ≥ 4.5:1；关键操作有明确 disabled 态；不依赖纯色传达唯一信息（日志同时有级别标签）。
+浅色工作台为主（对齐 grok-register-panel），可切换深色；正文对比 ≥ 4.5:1；关键操作有明确 disabled 态；不依赖纯色传达唯一信息（日志同时有级别标签）。

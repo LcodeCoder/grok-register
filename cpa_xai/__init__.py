@@ -3,8 +3,17 @@
 Produce CLIProxyAPI-compatible ``xai-<email>.json`` credentials.
 """
 
-from .accounts import AccountLine, existing_cpa_emails, parse_accounts_file
+from .accounts import (
+    AccountLine,
+    existing_cpa_emails,
+    iter_account_files,
+    load_registered_accounts,
+    parse_accounts_file,
+    remove_registered_account,
+)
 from .mint import mint_and_export
+from .oauth_device import refresh_access_token
+from .protocol_mint import ProtocolMintError, mint_with_sso_protocol
 from .probe import probe_mini_response, probe_models
 from .schema import (
     CLIENT_ID,
@@ -36,8 +45,14 @@ __all__ = [
     "credential_file_name",
     "existing_cpa_emails",
     "expired_from_access_token",
+    "iter_account_files",
+    "load_registered_accounts",
+    "remove_registered_account",
     "mint_and_export",
+    "mint_with_sso_protocol",
     "parse_accounts_file",
+    "ProtocolMintError",
+    "refresh_access_token",
     "probe_mini_response",
     "probe_models",
     "write_cpa_xai_auth",

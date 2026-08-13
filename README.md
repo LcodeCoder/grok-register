@@ -1,294 +1,230 @@
-# Grok 注册机（grok_reg）
+# grokLcode
 
-基于 **Chromium + DrissionPage + turnstilePatch** 的免费 Grok 账号注册机。
+Windows 桌面 Grok 注册控制台。填好邮箱后端和代理，点开始，盯着日志看成功 / 失败。成功号会落盘 SSO 账本，并可选铸出免费 Grok 4.5 / 4.6 用的 OIDC（CPA `xai-*.json`）。
 
-一条成功链路会产出两类凭证：
+[![GitHub](https://img.shields.io/badge/GitHub-LcodeCoder%2Fgrok--register-181717?logo=github)](https://github.com/LcodeCoder/grok-register)
 
-| 产物 | 用途 | 路径 |
+## 界面
+
+配置（邮箱 / Clash / CPA，开始按钮钉在底部）：
+
+![配置页](static/setting.png)
+
+跑批日志（时间 · 线程 · 级别 · 正文）：
+
+![日志页](static/running.png)
+
+账号列表（模型 / 测试 / 续期 / 补传 / 删除）：
+
+![账号页](static/account_list.png)
+
+## 两种用法
+
+### 1. 解压即用（推荐）
+
+1. 安装本机 **Google Chrome**（注册和铸造会拉起有头浏览器）
+2. 从 [Releases](https://github.com/LcodeCoder/grok-register/releases) 下载 `grokLcode-windows-x64.zip`
+3. **先解压到文件夹**（不要在压缩包里直接双击，也不要只拖出一个 exe）
+4. 双击 `grokLcode.exe`。第一次启动会解压自身，大约十几秒
+5. 第一次会弹出教程（F1 可再开）。在「配置」填邮箱和代理，点底部 **开始注册**
+
+`config.json`、`accounts_*.txt`、`cpa_auths/` 都写在 exe 同目录。
+
+若提示 `Failed to load Python DLL` / 找不到模块：先解压完整 zip；再安装 [VC++ 2015–2022 x64](https://aka.ms/vs/17/release/vc_redist.x64.exe)；检查杀毒软件有没有隔离文件。
+
+本机打包：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/build_exe.ps1
+# 产物：dist/grokLcode/grokLcode.exe
+#       dist/grokLcode-windows-x64.zip
+```
+
+### 2. 源码运行
+
+需要 Python 3.13、[uv](https://github.com/astral-sh/uv)、本机 Chrome。
+
+```powershell
+git clone https://github.com/LcodeCoder/grok-register.git
+cd grok-register
+uv sync
+uv run python grok_register_ttk.py
+```
+
+或双击 `start.bat`。
+
+可选：复制模板再改。不复制也行，GUI 里填完点开始会写出 `config.json`。
+
+```powershell
+copy config.example.json config.json
+```
+
+## 它做什么
+
+一条成功链路产出两类凭证，**不要混用**：
+
+| 产物 | 用途 | 落盘 |
 |------|------|------|
-| **SSO** | grok.com / grok2api Web 池 | `accounts_cli.txt` 第三段 + 可选推远端池 |
-| **OIDC（CPA xAI）** | 免费 **Grok 4.5**（Grok Build / cli-chat-proxy） | `cpa_auths/xai-<email>.json` |
+| **SSO** | grok.com / grok2api Web 池 | `accounts_cli.txt` / `accounts_YYYYMMDD_HHMMSS.txt` 第三段 |
+| **OIDC（CPA xAI）** | 免费 Grok 4.5 / 4.6（Grok Build / `cli-chat-proxy`） | `cpa_auths/xai-<邮箱>.json` |
 
-> **硬约束：SSO ≠ OIDC。**  
-> 免费 Grok 4.5 **不能**用 `accounts_cli` 里的 sso JWT 直接打；必须再走  
-> `accounts.x.ai` device-auth 铸 OIDC，写成 CPA 的 `type=xai` 认证文件。
-
-本仓库**自包含** OIDC/CPA 铸造代码（已内置 `cpa_xai/`）：
-
-- 库：`./cpa_xai/`
-- 成功 hook：`./cpa_export.py`
-- 批量补认证：`./scripts/backfill_cpa_xai_from_accounts.py`
-- 从 grok auth 导出：`./scripts/export_cpa_xai_from_grok_auth.py`
-
----
-
-## 整链示意
+免费 4.5 **不能**拿账本里的 sso JWT 直接打，必须再走 `accounts.x.ai` device-auth 铸 OIDC。
 
 ```
-[邮箱 CloudMail] → 注册 accounts.x.ai
-       ↓
- accounts_cli.txt          email----password----sso
-       ↓
- grok2api 池 (可选)        SSO → Web 非 4.5 模型
-       ↓
- device-auth OIDC mint     有头 Chromium + turnstilePatch
-       ↓
- cpa_auths/xai-email.json  【注册机主导出，必须】
-       ↓ (cpa_copy_to_hotload=true 时)
- CPA auth-dir 热加载       【可选】
-       ↓
- CLIProxyAPI :8317         /v1/chat/completions  model=grok-4.5
+邮箱后端 → 注册 accounts.x.ai → SSO 账本
+       → （可选）grok2api 入池
+       → device-auth 铸 OIDC
+       → cpa_auths/xai-email.json
+       → （可选）CPA 热加载 / management 上传
 ```
 
----
+## 配置页怎么填
 
-## 环境
+开始 / 停止钉在配置页最底下，不用滚回去找。
+
+**运行**
+
+- 邮箱服务商：`cloudflare` / `cloudmail` / `duckmail` / `yyds`（下面字段会跟着切）
+- 数量、并发（第一次建议 1×1，稳定后再加）
+- 代理：`http://127.0.0.1:7890` 一类。xAI 通常需要；留空=直连
+
+**Clash 节点（可选）**
+
+填 Clash / Mihomo external-controller（常见 `http://127.0.0.1:9097`），刷新后切节点。随机切换必须填关键字，如 `香港`。
+
+**邮箱后端**
+
+| 服务商 | 必填 |
+|--------|------|
+| Cloudflare 临时邮箱 | API Base、路径四段、默认域名；按 settings 的 `needAuth` 选鉴权 |
+| CloudMail | Worker URL、管理员邮箱/密码、默认域名 |
+| DuckMail / YYDS | API Key 或 JWT |
+
+CF 路径常见两套（逗号四段，必须和后端一致）：
+
+```
+新：/api/domains,/api/new_address,/api/token,/api/mails
+旧：/domains,/accounts,/token,/messages
+```
+
+**CPA · OIDC**
+
+- 注册成功后 mint OIDC：默认开
+- Base URL：**必须** `https://cli-chat-proxy.grok.com/v1`（不要填 `api.x.ai`）
+- 导出目录：默认 `./cpa_auths`
+- 无头：保持关。纯 headless 容易被 Cloudflare 拦
+- Management：可选，测连通后再开上传
+
+点「开始注册」会先保存 `config.json`。F1 打开分章教程，可对照着填。
+
+## 账号页
+
+列表聚合 `accounts_cli.txt` + 所有 `accounts_*.txt`。同一邮箱以较新的文件为准。
+
+| 操作 | 作用 |
+|------|------|
+| 点邮箱 | 看密码 / SSO（可显示、复制） |
+| 右键邮箱 | 复制邮箱 |
+| 模型 | 拉该号 `cli-chat-proxy` 的 `/models` 目录 |
+| 测试 | 发一条 hello，更新状态 |
+| 续期 | 刷新 token；不行再协议铸；再不行开浏览器 |
+| 补传 | 把本地 `xai-*.json` 推到 CPA management |
+| 删除 | 清本地账本和 CPA 文件（先确认）。不动 `emails_used.txt`，也不删远端 |
+
+`/models` 上游现在经常只展示一条（例如 `grok-4.6`）。目录里没有的 id（如 `grok-4.5`）仍可能能直接调用，列表以目录为准，不会逐个实测。
+
+## 日志
+
+每一行：时间 · 线程 · 级别（STEP / OK / ERR / WARN / CPA / INFO）· 正文。停在底部会跟随新行。「复制全部」进剪贴板。
+
+第一次跑通，日志里应依次出现：创建邮箱 → 验证码 → 填资料 → SSO → 注册成功 → `[cpa] 已写 xai-....json`。
+
+## 快捷键
+
+| 键 | 作用 |
+|----|------|
+| `F1` | 教程 |
+| `Ctrl+1` / `2` / `3` | 配置 / 账号 / 日志 |
+| `Ctrl+F` | 账号搜索 |
+| `Esc` | 关弹窗；在搜索框则清空 |
+
+## 环境与代理
 
 | 依赖 | 说明 |
 |------|------|
-| Linux + 桌面 `DISPLAY` | OIDC 确认默认**有头**浏览器；纯 headless 易被 Cloudflare 拦 |
-| `mise` + `uv` + Python 3.12/3.13 | 本目录 `mise.toml` / `uv.lock` |
-| `chromium` | DrissionPage 驱动 |
-| 代理 | xAI / accounts.x.ai 通常需要，如 `http://127.0.0.1:7890` |
-| 可选 | 本机 grok2api `:8000`、CLIProxyAPI(CPA) `:8317` |
+| Windows 10/11 桌面 | GUI + 有头 Chrome |
+| Chrome | DrissionPage 驱动注册 / 铸造 |
+| 代理 | 访问 xAI 通常需要，如 Clash `7890` / `7897` |
+| 可选 | grok2api、CLIProxyAPI(CPA)、Clash API |
 
-```bash
-cd /path/to/grok_reg
-mise install
+代理优先级：
+
+```
+cpa_proxy  >  proxy  >  环境变量 https_proxy / http_proxy
+```
+
+`cpa_proxy` 填 `direct` / `none` / `off` 时，铸造强制直连。Chromium `--proxy-server` 不能带账号密码。
+
+## 源码 / CLI
+
+```powershell
 uv sync
-uv run python -c "from DrissionPage import Chromium; print('OK')"
-```
-
----
-
-## 配置
-
-1. 复制模板并编辑（模板内 `"//…"` 键是注释，加载时忽略）：
-
-```bash
-cp config.example.json config.json
-# 编辑 config.json：邮箱、proxy、grok2api、cpa_*
-```
-
-2. **每个字段含义见 `config.example.json` 内注释键**，勿删示例里的 `//_readme` 段。  
-   运行时读取的是 `config.json`（可同样使用 `//` 注释键）。
-
-### 代理优先级（重要）
-
-| 字段 | 作用 |
-|------|------|
-| `proxy` | **注册** Chromium + 邮箱等 HTTP |
-| `cpa_proxy` | **OIDC mint**（device-code / token 轮询 / probe / 确认浏览器） |
-
-解析顺序（配置优先，**盖过** shell 的 `https_proxy`）：
-
-```
-cpa_proxy  >  proxy  >  环境变量 https_proxy/http_proxy
-```
-
-- 只配 `proxy=http://127.0.0.1:7890` 且 `cpa_proxy` 为空 → mint 也走 7890  
-- 两者都配 → mint 只用 `cpa_proxy`  
-- 以前调试时在 shell 里 `export https_proxy=7890` **不会再压过** config  
-- Chromium `--proxy-server` **不能**带 `user:pass`（账号会剥掉，仅 host:port）；HTTP 库仍可用带认证的 URL  
-
-### 与 CPA 相关的关键项（摘要）
-
-| 字段 | 含义 | 建议 |
-|------|------|------|
-| `cpa_export_enabled` | 注册成功后是否 mint OIDC | `true` |
-| `cpa_auth_dir` | **主导出目录**（注册机内） | `./cpa_auths` 或绝对路径 |
-| `cpa_copy_to_hotload` | 是否复制到 CPA 热加载目录 | **可选**，默认模板 `false` |
-| `cpa_hotload_dir` | CPA `auth-dir` 挂载路径 | 仅 copy 时需要 |
-| `cpa_base_url` | 上游 API 根 | **必须** `https://cli-chat-proxy.grok.com/v1` |
-| `cpa_headless` | 浏览器无头 | **`false`**（推荐） |
-| `cpa_force_standalone` | 独立浏览器做 consent | **`true`** |
-| `cpa_proxy` | mint 专用代理 | 如 `http://127.0.0.1:7890`；空则用 `proxy` |
-| `proxy` | 注册主代理 | 如 本机 HTTP 代理 `7890` |
-| `api_reverse_tools` | 高级：自定义 `cpa_xai` 父目录；空=本仓库根 | 一般留空 |
-| `cpa_mint_required` | mint 失败是否整号失败 | 通常 `false` |
-
-### 落盘约定
-
-| 路径 | 是否必须 | 说明 |
-|------|----------|------|
-| `accounts_cli.txt` | 是 | 主账本 `email----password----sso` |
-| `cpa_auths/xai-*.json` | 是（开 export 时） | CPA 格式 OIDC 归档 |
-| CPA `…/auths/xai-*.json` | 可选 | 热加载；由 `cpa_copy_to_hotload` 控制 |
-| `cookies/grok/` | 可选 | 调试 cookie 快照 |
-| ~~`tokens/grok/`~~ | **已移除** | 与 accounts_cli 冗余，不再写入 |
-
----
-
-## 命令：批量注册 + 认证（整链）
-
-前置：
-
-```bash
-export https_proxy=http://127.0.0.1:7890
-export http_proxy=http://127.0.0.1:7890
-export DISPLAY=${DISPLAY:-:0}
-cd /path/to/grok_reg
-```
-
-### A. 新注册 N 个号（含 SSO + 可选 OIDC 导出）
-
-```bash
-# 在已有 accounts_cli 基础上再注册 1 个（推荐）
+uv run python grok_register_ttk.py
 uv run python register_cli.py --extra 1 --threads 1
-
-# 再注册 5 个
-uv run python register_cli.py --extra 5 --threads 2
-
-# --count 是「总数目标（含已有）」；已有 326 时 --count 326 会直接结束
-# 不要用 --count 1 期望「只新开 1 个」——请用 --extra
-uv run python register_cli.py --count 0 --threads 1   # 0=不限（慎用）
+uv run python -u scripts/backfill_cpa_xai_from_accounts.py --limit 1 --probe --timeout 300
 ```
 
-成功时：
+`register_cli.py`：`--extra N` 再注册 N 个；`--count N` 是总数目标（含已有行）。不要用 `--count 1` 期望「只新开 1 个」。
 
-1. 追加 `accounts_cli.txt`
-2. 可选：推 grok2api `ssoBasic`
-3. 若 `cpa_export_enabled`：device-auth → 写 `cpa_auths/xai-<email>.json`
-4. 若 `cpa_copy_to_hotload`：再拷到 `cpa_hotload_dir`
+Linux 服务器无桌面时用 Docker（见 `Dockerfile`），OIDC 确认默认仍要有头浏览器。
 
-有头窗口会弹出 Chromium；OIDC 段需点选流程由脚本自动完成（继续 → 邮箱登录 → **真实点击「允许」**）。
+## 目录
 
-### B. 存量号补认证（只 mint OIDC，不重新注册）
-
-对 `accounts_cli.txt` 里还没有 `xai-*.json` 的账号批量 device-auth：
-
-```bash
-cd /path/to/grok_reg
-export DISPLAY=${DISPLAY:-:0}
-# 代理可写 config.json 的 proxy / cpa_proxy
-
-# 先跑 1 个验证
-uv run python -u scripts/backfill_cpa_xai_from_accounts.py \
-  --limit 1 --probe --timeout 300
-
-# 全量补齐（跳过已有 xai 文件；约 40–60s/号）
-uv run python -u scripts/backfill_cpa_xai_from_accounts.py \
-  --limit 0 --probe --timeout 300 --sleep 3
+```
+grok-register/
+  grok_register_ttk.py     # 桌面入口
+  start.bat                # 源码一键启动
+  ui_guide.py              # 应用内教程
+  clash_api.py             # Clash / Mihomo
+  cpa_export.py            # 注册成功 → 铸 OIDC
+  cpa_xai/                 # mint / probe / 写 xai-*.json
+  turnstilePatch/          # Cloudflare Turnstile 扩展
+  config.example.json      # 配置模板（// 键是注释）
+  static/                  # README 截图
+  scripts/                 # 补认证、探测、打包
+  grokLcode.spec           # PyInstaller
 ```
 
-常用参数：
+运行后本地才会出现（已 gitignore）：
 
-| 参数 | 含义 |
+```
+config.json
+accounts_*.txt / accounts_cli.txt
+cpa_auths/xai-*.json
+emails_used.txt
+```
+
+## 排错
+
+| 现象 | 处理 |
 |------|------|
-| `--limit N` | 本次最多处理 N 个缺失号；`0`=全部缺失 |
-| `--email x@y` | 只处理指定邮箱 |
-| `--out-dir` | 注册机主导出目录 |
-| `--cpa-dir` | 成功后**复制**到此（CPA 热加载）；不需要可指空目录或改脚本 |
-| `--probe` | 检查 token 是否列出 `grok-4.5`（默认开） |
-| `--probe-chat` | 再打一发最小 chat（更慢） |
-| `--headless` | 无头（不推荐；易 CF） |
-| `--no-skip-existing` | 强制重铸已有文件 |
+| 打不开注册页 | 代理 / Clash 节点能不能访问 x.ai |
+| 创建邮箱失败 | Key、CF Base、路径四段、鉴权模式 |
+| 一直等验证码 | 域名 MX、messages 路径、CloudMail token |
+| SSO 等不到 | 保持有头；确认 `turnstilePatch` 还在 |
+| 铸 OIDC 失败 | 换节点再续期；不要开无头 |
+| hello / 模型失败 | 先看是否过期；Base URL 必须是 cli-chat-proxy |
+| exe 闪退 | 先装 Chrome；杀毒软件可能误报 PyInstaller 包 |
+| `/models` 只有 4.6 | 上游目录如此；调用仍可写 `grok-4.5` |
 
-> backfill 默认 **headed**。需本机显示与代理。
-
-### C. 从已有 Grok Build `~/.grok/auth.json` 导出单个 CPA 文件
-
-```bash
-cd /path/to/grok_reg
-uv run python scripts/export_cpa_xai_from_grok_auth.py \
-  --out-dir ./cpa_auths
-# 需要热加载时再手动 cp 到 CPA auth-dir
-```
-
-### D. 手动导入 CPA 热加载（`cpa_copy_to_hotload=false` 时）
-
-```bash
-# 单文件（CPA_AUTH_DIR = 你的 CLIProxyAPI auth-dir）
-cp -a ./cpa_auths/xai-USER@domain.json "$CPA_AUTH_DIR"/
-chmod 600 "$CPA_AUTH_DIR"/xai-USER@domain.json
-
-# 或整目录同步（慎用：勿覆盖非 free 的 xai 付费文件）
-# rsync -a --ignore-existing cpa_auths/xai-*.json "$CPA_AUTH_DIR"/
-```
-
-CPA 一般会监视 auth-dir；若无热加载，重启/刷新 CLIProxyAPI 后再测。
-
-### E. 调用验证（免费 Grok 4.5）
-
-```bash
-# 读 CPA api-keys（示例）
-KEY="<你的 CPA API KEY>"
-
-curl -sS http://127.0.0.1:8317/v1/models -H "Authorization: Bearer $KEY" | head
-
-curl -sS http://127.0.0.1:8317/v1/chat/completions \
-  -H "Authorization: Bearer $KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "grok-4.5",
-    "messages": [{"role":"user","content":"Reply with exactly OK"}],
-    "stream": false
-  }'
-```
-
-期望：`model` 类似 `grok-4.5-build-free`，HTTP 200。  
-Agent（如 pi）可把 provider `baseUrl` 指到 `http://127.0.0.1:8317/v1`，**无需 agskin**。
-
----
-
-## CLI 参数速查（`register_cli.py`）
-
-| 参数 | 含义 |
-|------|------|
-| `--extra N` | **再新注册 N 个**（推荐） |
-| `--count N` | 账号**总数目标**（含 `accounts_cli` 已有行）；已达标则退出 |
-| `--threads N` | 并发 1–10 |
-| `--accounts-file` | 账本路径，默认本目录 `accounts_cli.txt` |
-
----
-
-## 故障排查（OIDC / CPA）
-
-| 现象 | 原因 / 处理 |
-|------|-------------|
-| 一直 `authorization_pending` | 未真实完成 consent；需到「设备已授权」页且 token poll 200 |
-| `Invalid action` | 用 JS 点了「允许」导致表单 action 空 → 必须**真实 click**（库已修） |
-| 误点「全部允许」 | 按钮匹配必须 **exact**（`允许` ≠ `全部允许`） |
-| Cloudflare Attention Required | 关掉 headless；确认 turnstilePatch、代理、有头 `DISPLAY` |
-| 有 token 但无 grok-4.5 | `base_url` 是否为 `cli-chat-proxy`；probe 失败勿导入 |
-| CPA 401 | api-key 错；或 auth 未进热加载目录 |
-| 注册成功但无 `cpa_auths` | `cpa_export_enabled`？是否含 `cpa_xai/`？看日志 / `cpa_auth_failed.txt` |
-
-调试原则：**逐步看真实页面**，不要只信 UI 文案里的 “return to your device”（整页 HTML 会误触发假成功）。以 **token 端点返回 `access_token`** 为准。
-
----
-
-## 目录结构（精简）
-
-```
-grok_reg/
-  register_cli.py          # CLI 批量注册入口
-  grok_register_ttk.py     # 浏览器注册核心
-  cpa_export.py            # 成功 hook → 本仓库 cpa_xai
-  cpa_xai/                 # OIDC mint / CPA 写出（自包含）
-  scripts/
-    backfill_cpa_xai_from_accounts.py
-    export_cpa_xai_from_grok_auth.py
-  config.example.json      # 带 // 注释的字段模板
-  config.json              # 本地实配（勿提交密钥）
-  accounts_cli.txt         # 主账本 email----password----sso
-  cpa_auths/               # 【本地归档】xai-<email>.json
-  cookies/                 # 可选 cookie 快照
-  turnstilePatch/          # CF Turnstile 扩展
-```
-
----
+调试以 token 端点真正返回 `access_token` 为准，不要只信页面上的 “return to your device”。
 
 ## 安全
 
-- `config.json`、`accounts_cli.txt`、`cpa_auths/*.json` 含密码与 refresh_token，**权限 600 / 勿提交 git**
-- CPA 热加载目录同样 intermediate 密钥，注意备份与权限
-- 免费 Build 有额度/风控；批量 mint 请控速（`--sleep`）
+- `config.json`、账本、`cpa_auths/*.json` 含密码和 refresh_token，**不要提交 git、不要发到公开图床**
+- 本仓库的截图已打码邮箱；你自己截图时注意日志里的账号
+- 免费 Build 有额度和风控，批量请控并发和间隔
 
----
+## 许可
 
-
-## 相关
-
-- CLIProxyAPI / CPA：自备；把 `cpa_auths/xai-*.json` 拷到 CPA 的 auth-dir 即可热加载
-- free Grok 4.5 只走 Build OIDC + `cli-chat-proxy`，不是网页 SSO
+仅供个人 / 小团队在本机运维使用。请遵守 xAI 与邮箱服务商条款。
